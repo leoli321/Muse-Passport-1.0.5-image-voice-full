@@ -610,6 +610,23 @@ index 0f8f2a4..4de9d5e 100644
      portENTER_CRITICAL(&s_lock);
      s_reader.following = false;
      s_reader.revision++;
+diff --git a/esp32/components/muse/muse_speech.c b/esp32/components/muse/muse_speech.c
+index 230e97f..56d8577 100644
+--- a/esp32/components/muse/muse_speech.c
++++ b/esp32/components/muse/muse_speech.c
+@@ -134,7 +134,11 @@ void muse_speech_receive(const uint8_t *data,size_t len) {
+ }
+ bool muse_speech_request(const char *note,const char *message) {
+     if (busy) return false;
+-    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) return true;
++    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) {
++        ESP_LOGI("reply_speech", "not requested: stopped=%d speaker_on=%d link_ready=%d",
++                 (int)stopped, (int)muse_settings_speaker_on(), (int)muse_link_speech_ready());
++        return true;
++    }
+     if (!lock || next_session==UINT32_MAX) return true;
+     uint32_t id=++next_session;
+     cJSON *request=cJSON_CreateObject();
 diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
 index 8a0a7c2..ac0533e 100644
 --- a/esp32/components/muse/muse_ui.h
@@ -755,7 +772,7 @@ index 304059b..8250fdc 100644
 +bool muse_wifi_join_saved(void);
 +void muse_wifi_drop(void);
 diff --git a/esp32/main/muse_glue.c b/esp32/main/muse_glue.c
-index 6739ed9..47cc7cd 100644
+index 6739ed9..41ac411 100644
 --- a/esp32/main/muse_glue.c
 +++ b/esp32/main/muse_glue.c
 @@ -173,7 +173,7 @@ static void set_fail(const char *why) {
@@ -767,12 +784,15 @@ index 6739ed9..47cc7cd 100644
          out->state = MUSE_WIFI_OFF;
          strlcpy(out->detail, "Through Android BLE", sizeof(out->detail));
          return;
-@@ -304,6 +304,40 @@ static void op_wifi_forget(const char *ssid) {
+@@ -304,6 +304,46 @@ static void op_wifi_forget(const char *ssid) {
      if (found) keeper_kick(KEEP_FORGET);
  }
  
 +// Reply images: 1.0.5 keeps Wi-Fi idle after pairing (the chat link goes over
 +// the phone), so join the saved network on demand and leave it again after.
++// s_image_wifi tells the keeper to leave that link alone while it's up.
++static volatile bool s_image_wifi;
++
 +static bool op_wifi_join_saved(void) {
 +    if (wifi_mgr_is_connected()) return true;
 +    char ssid[MUSE_SSID_MAX + 1] = "";
@@ -792,7 +812,9 @@ index 6739ed9..47cc7cd 100644
 +    bool ok = false;
 +    if (ssid[0]) {
 +        ESP_LOGI(TAG, "reply image: joining saved Wi-Fi");
++        s_image_wifi = true;
 +        ok = wifi_mgr_connect(ssid, pass, 15000);
++        if (!ok) s_image_wifi = false;
 +        ESP_LOGI(TAG, "reply image: Wi-Fi %s", ok ? "joined" : "join failed");
 +    } else {
 +        ESP_LOGW(TAG, "reply image: no saved Wi-Fi network");
@@ -802,13 +824,14 @@ index 6739ed9..47cc7cd 100644
 +}
 +
 +static void op_wifi_drop(void) {
++    s_image_wifi = false;
 +    if (wifi_mgr_is_connected()) wifi_mgr_disconnect();
 +}
 +
  // Whether ssid is a saved network. Call with s_lock held.
  static bool saved_locked(const char *ssid) {
      for (int i = 0; i < s_saved_count; i++) {
-@@ -422,6 +456,8 @@ static const muse_link_ops_t s_ops = {
+@@ -422,6 +462,8 @@ static const muse_link_ops_t s_ops = {
      .wifi_nap = op_wifi_nap,
      .wifi_saved = op_wifi_saved,
      .wifi_forget = op_wifi_forget,
@@ -817,3 +840,20 @@ index 6739ed9..47cc7cd 100644
  };
  
  // ---- Keeper: joins a saved network and applies BLE, on an internal stack ----
+@@ -549,10 +591,15 @@ static void keeper_task(void *arg) {
+         bool have = s_ssid[0] != '\0';
+         napped = napped && s_nap;
+         bool phone_only = false;
++        bool hold_wifi = false;
+ #if CONFIG_MUSE_PHONE_BRIDGE
+         phone_only = config_is_provisioned();
++        hold_wifi = s_image_wifi;
+ #endif
+-        if (phone_only || !muse_settings_wifi_on() || !have) {
++        if (hold_wifi) {
++            // A reply image holds the link: keep it up, no joins, no disconnect.
++            if (wifi_mgr_is_connected()) joined_gen = s_creds_gen;
++        } else if (phone_only || !muse_settings_wifi_on() || !have) {
+             if (wifi_mgr_is_connected()) {
+                 ESP_LOGI(TAG, "wifi %s; disconnecting", have ? "off" : "forgotten");
+                 wifi_mgr_disconnect();

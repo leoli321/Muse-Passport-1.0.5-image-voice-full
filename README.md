@@ -12,12 +12,13 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 | 文件 | 说明 |
 | --- | --- |
 | `Muse-Passport-1.0.5-image-voice-full.bin` | 8 MB 完整合并镜像（从地址 `0x0` 刷入） |
-| `patch/reply-image.patch` | 相对上游 `664f5c2` 的回复图片源码改动（新增 `muse_passport_image.c/.h`，改动 `muse_ui_passport.c`、`muse_ui.h`、`muse_chat_link.c`、`muse_passport_reader.c`、`muse_link.c/.h`、`muse_wifi.h`、`main/muse_glue.c`、`CMakeLists.txt`） |
+| `patch/reply-image.patch` | 相对上游 `664f5c2` 的改动（新增 `muse_passport_image.c/.h`，改动 `muse_ui_passport.c`、`muse_ui.h`、`muse_chat_link.c`、`muse_passport_reader.c`、`muse_speech.c`、`muse_link.c/.h`、`muse_wifi.h`、`main/muse_glue.c`、`CMakeLists.txt`） |
 
 - 大小：4,001,792 字节
-- SHA-256：`47ef7c8b46bffbe0be9584e64bbe1f2e50dfacd12905c5e3cc80c755d4f48f75`
+- SHA-256：`5ed440470c4b41394e674e619c4db60b2f763f529df636507ca1ef86bb2359a3`
 - 构建：ESP-IDF 6.0.1，`IDF_TARGET=esp32c3`，`PROJECT_VER=1.0.5`，默认配置 `sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-folotoy-passport;devices/sdkconfig.muse-passport-ble`（发布配置，空 SDK token），`CONFIG_MUSE_PHONE_BRIDGE=y`。
 - 修订记录：
+  - 2026-12-27 v3：修复“配对后 Wi-Fi 被后台任务立刻断开”的竞态——配对后 `muse_glue.c keeper_task` 每秒都会检查 `phone_only && wifi_mgr_is_connected()` 并断开 Wi-Fi，会打断图片下载；新增 `s_image_wifi` 标记，图片持有 Wi-Fi 时 keeper 不 Join 也不断线。另在 `muse_speech.c muse_speech_request()` 跳过朗读时打印原因（`reply_speech: not requested: stopped=.. speaker_on=.. link_ready=..`），方便排查“没朗读”。
   - 2026-12-27 v2：修复配对后图片不显示——1.0.5 手机桥固件配对后 Wi-Fi 状态恒为 OFF（`muse_glue.c op_wifi_status` 报 "Through Android BLE"），图片模块原先把 `muse_wifi_connected()` 当下载前置条件所以永远不下载。现改为 `muse_wifi_join_saved()` 按需连接已保存 Wi-Fi（配对时由官方 Muse App 写入），朗读结束后下载，完成即断开；`op_wifi_status` 连接期间如实上报；图片模式强制小头像布局避免大头像遮挡。
   - v1（旧包 SHA-256 `fa7e7073…c803c`）：首版，未修 Wi-Fi 前置问题，配对后不会显示图片。
 
@@ -46,6 +47,7 @@ esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full.bin
 - 图片 URL 从回复的 caption 文本（最多 768 字节）里解析，很长的回复如果图片链接在 768 字节之后会被截断，串口日志会打印 `passport_image: reply has no image link`。
 - 图片由设备直接发起 HTTP(S) 请求，伴侣 App 不参与图片下载。
 - 排障串口日志关键字（tag `passport_image`）：`reply has no image link`（回复里没解析到图片 URL）、`reply image: joining saved Wi-Fi` / `reply image: Wi-Fi joined|join failed`、`reply image: <url>`、`reply image shown|not shown`。
+- 排障串口日志关键字（tag `reply_speech`）：`not requested: stopped=.. speaker_on=.. link_ready=..`（被跳过朗读及原因）、`frames=.. state=..`（朗读结束：state 2 成功 / 3 取消 / 5 失败）。
 
 ## 源码补丁
 
