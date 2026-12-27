@@ -39,12 +39,58 @@ index 32a0dc0..4904493 100644
      end_turn();
      xQueueReset(s_events);
      memset(&s_turn, 0, sizeof(s_turn));
+diff --git a/esp32/components/muse/muse_link.c b/esp32/components/muse/muse_link.c
+index ce932b7..d298998 100644
+--- a/esp32/components/muse/muse_link.c
++++ b/esp32/components/muse/muse_link.c
+@@ -115,6 +115,19 @@ bool muse_link_ble_started(void)
+     return s_ops && s_ops->ble_started && s_ops->ble_started();
+ }
+ 
++/* Reply images: join the saved Wi-Fi on demand and leave afterwards. */
++bool muse_wifi_join_saved(void)
++{
++    return s_ops && s_ops->wifi_join_saved && s_ops->wifi_join_saved();
++}
++
++void muse_wifi_drop(void)
++{
++    if (s_ops && s_ops->wifi_drop) {
++        s_ops->wifi_drop();
++    }
++}
++
+ bool muse_link_req_ready(void)
+ {
+     return s_ops && s_ops->req_ready && s_ops->req_ready();
+diff --git a/esp32/components/muse/muse_link.h b/esp32/components/muse/muse_link.h
+index 1883f4b..09808a9 100644
+--- a/esp32/components/muse/muse_link.h
++++ b/esp32/components/muse/muse_link.h
+@@ -71,6 +71,8 @@ typedef struct {
+     void (*wifi_nap)(bool nap);                   /* screen off a while: leave Wi-Fi until false */
+     int (*wifi_saved)(muse_wifi_saved_t *out, int max);   /* most recently joined first */
+     void (*wifi_forget)(const char *ssid);        /* one saved network; empty forgets them all */
++    bool (*wifi_join_saved)(void);                /* reply images: join the saved network now */
++    void (*wifi_drop)(void);                      /* leave again once the picture is in */
+     bool (*speech_ready)(void);
+     bool (*speech_follow_ready)(void);
+     bool (*speech_send)(uint8_t type, const void *data, size_t len);
+@@ -91,6 +93,8 @@ void muse_link_reset_setup(void);
+ /* The first saved network, owned by Link. Return false when Link hasn't registered. */
+ bool muse_link_wifi_get(char *ssid, char *pass);
+ bool muse_link_wifi_set(const char *ssid, const char *pass);
++bool muse_link_wifi_join_saved(void);
++void muse_link_wifi_drop(void);
+ bool muse_link_ble_started(void);
+ /* Requests on Link's session (noise_ctrl_req_* in main/noise_control.h); open returns 0 if down. */
+ bool muse_link_req_ready(void);
 diff --git a/esp32/components/muse/muse_passport_image.c b/esp32/components/muse/muse_passport_image.c
 new file mode 100644
-index 0000000..788b1c1
+index 0000000..4409b19
 --- /dev/null
 +++ b/esp32/components/muse/muse_passport_image.c
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,462 @@
 +/* SPDX-License-Identifier: Apache-2.0
 + *
 + * Reply images for the FoloToy AI Passport.
@@ -84,6 +130,7 @@ index 0000000..788b1c1
 +#include "muse_board.h"
 +#include "muse_ui.h"
 +#include "muse_wifi.h"
++#include "muse_speech.h"
 +
 +static const char *TAG = "passport_image";
 +
@@ -300,8 +347,9 @@ index 0000000..788b1c1
 +/* Downloads and draws one picture. On success the UI stays in image mode. */
 +static bool show_url(const char *url, uint32_t gen)
 +{
-+    if (!muse_wifi_connected()) {
-+        ESP_LOGW(TAG, "reply image not fetched: device Wi-Fi is not connected");
++    bool wifi_was_connected = muse_wifi_connected();
++    if (!wifi_was_connected && !muse_wifi_join_saved()) {
++        ESP_LOGW(TAG, "reply image not fetched: no Wi-Fi connection");
 +        return false;
 +    }
 +    ESP_LOGI(TAG, "reply image: %.120s (heap %u, largest %u)",
@@ -309,7 +357,10 @@ index 0000000..788b1c1
 +             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 +
 +    draw_t *d = calloc(1, sizeof(*d));
-+    if (!d) return false;
++    if (!d) {
++        if (!wifi_was_connected) muse_wifi_drop();
++        return false;
++    }
 +    d->cur_band = -1;
 +    d->gen = gen;
 +    d->deadline = esp_timer_get_time() + IMG_DEADLINE_US;
@@ -393,6 +444,7 @@ index 0000000..788b1c1
 +    free(pool);
 +    if (d->http) esp_http_client_cleanup(d->http);
 +    free(d);
++    if (!wifi_was_connected) muse_wifi_drop();
 +    ESP_LOGI(TAG, "reply image %s (heap %u)", ok ? "shown" : "not shown",
 +             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 +    return ok;
@@ -432,7 +484,13 @@ index 0000000..788b1c1
 +
 +        if (restore) restore_ui();
 +        if (have) {
-+            if (show_url(url, gen)) {
++            /* Let the spoken reply finish first: joining Wi-Fi and downloading
++             * share the radio with the BLE speech stream. */
++            int64_t give_up = esp_timer_get_time() + 45LL * 1000000;
++            while (muse_speech_busy() && s_hide_gen == gen && esp_timer_get_time() < give_up) {
++                vTaskDelay(pdMS_TO_TICKS(100));
++            }
++            if (s_hide_gen == gen && show_url(url, gen)) {
 +                xSemaphoreTake(s_mutex, portMAX_DELAY);
 +                if (s_hide_gen == gen) {
 +                    s_showing = true;
@@ -464,7 +522,11 @@ index 0000000..788b1c1
 +void muse_passport_image_reply_text(const char *text)
 +{
 +    char url[IMG_URL_MAX];
-+    if (!s_task || !extract_image_url(text, url, sizeof(url))) return;
++    if (!s_task) return;
++    if (!extract_image_url(text, url, sizeof(url))) {
++        if (text && text[0]) ESP_LOGI(TAG, "reply has no image link");
++        return;
++    }
 +    xSemaphoreTake(s_mutex, portMAX_DELAY);
 +    bool dup = strcmp(url, s_last) == 0;
 +    if (!dup) {
@@ -570,7 +632,7 @@ index 8a0a7c2..ac0533e 100644
 +bool muse_ui_passport_image_enter(void);
 +void muse_ui_passport_image_leave(void);
 diff --git a/esp32/components/muse/muse_ui_passport.c b/esp32/components/muse/muse_ui_passport.c
-index 9119c49..688abcc 100644
+index 9119c49..3a66e7a 100644
 --- a/esp32/components/muse/muse_ui_passport.c
 +++ b/esp32/components/muse/muse_ui_passport.c
 @@ -17,6 +17,7 @@
@@ -599,7 +661,7 @@ index 9119c49..688abcc 100644
      if (menu_probe && --menu_probe == 0) {
          ESP_LOGI(TAG, "menu stack free=%u heap=%u largest=%u",
                   (unsigned)uxTaskGetStackHighWaterMark(NULL),
-@@ -108,9 +113,11 @@ static void frame(lv_timer_t *timer)
+@@ -108,24 +113,30 @@ static void frame(lv_timer_t *timer)
      bool reading = mode != MUSE_MODE_LISTENING && mode != MUSE_MODE_OFF
                  && muse_passport_reader_page(&page);
      bool changed;
@@ -612,7 +674,20 @@ index 9119c49..688abcc 100644
      } else {
          if (s_reader_visible) s_caption_version = UINT32_MAX;
          changed = muse_state_caption(caption, sizeof(caption), &s_caption_version);
-@@ -125,7 +132,7 @@ static void frame(lv_timer_t *timer)
+     }
+     s_reader_visible = reading;
++    /* A reply image owns rows 108-269: keep the avatar in its small reading
++     * corner even if the reader page is not up yet, so LVGL never paints the
++     * big face over the picture. */
++    bool small_face = reading || s_image_mode;
+     static const lv_image_dsc_t *shown_avatar;
+     if (!menu) {
+         muse_mode_t avatar_mode = muse_speech_started() ? MUSE_MODE_SPEAKING : mode;
+-        const lv_image_dsc_t *avatar = passport_avatar_frame(avatar_mode, reading, (unsigned)(now * 10), muse_state_level());
++        const lv_image_dsc_t *avatar = passport_avatar_frame(avatar_mode, small_face, (unsigned)(now * 10), muse_state_level());
+         if (shown_avatar != avatar) { lv_image_set_src(s_face, avatar); shown_avatar = avatar; }
+-        lv_obj_set_pos(s_face, reading ? 20 : 56, reading ? 49 : 71);
++        lv_obj_set_pos(s_face, small_face ? 20 : 56, small_face ? 49 : 71);
      }
      lv_obj_set_pos(s_reply, 20, reading ? 108 : 213);
      lv_obj_set_height(s_reply, reading ? 161 : 64);
@@ -621,7 +696,7 @@ index 9119c49..688abcc 100644
      if (changed) {
          uint32_t at = 0;
          while (caption[at]) {
-@@ -137,7 +144,7 @@ static void frame(lv_timer_t *timer)
+@@ -137,7 +148,7 @@ static void frame(lv_timer_t *timer)
          }
          set_text(s_reply, caption);
      }
@@ -630,7 +705,7 @@ index 9119c49..688abcc 100644
          set_text(s_reply, "按住 OK，和我说话吧");
      }
      muse_power_t power = muse_state_power();
-@@ -216,10 +223,35 @@ esp_err_t muse_ui_start(void)
+@@ -216,10 +227,35 @@ esp_err_t muse_ui_start(void)
      }
      s_ready = true;
      muse_board->display_unlock();
@@ -666,3 +741,79 @@ index 9119c49..688abcc 100644
  bool muse_ui_dark(void) { return s_dark; }
  void muse_ui_show_face(void) { if (s_ready) muse_menu_close(); }
  void muse_ui_set_swipe_enabled(bool enabled) { (void)enabled; }
+diff --git a/esp32/components/muse/muse_wifi.h b/esp32/components/muse/muse_wifi.h
+index 304059b..8250fdc 100644
+--- a/esp32/components/muse/muse_wifi.h
++++ b/esp32/components/muse/muse_wifi.h
+@@ -82,3 +82,8 @@ int muse_wifi_scan_results(muse_wifi_ap_t *out, int max, uint32_t *gen);
+ int muse_wifi_saved(muse_wifi_saved_t *out, int max);
+ /* Forgets one saved network, disconnecting first if it's the one in use. */
+ void muse_wifi_forget(const char *ssid);
++/* Reply images: join the first saved network now, and leave it again once the
++ * picture is in. 1.0.5 keeps Wi-Fi idle after pairing (the chat link runs over
++ * the phone), so the image fetch brings it up on demand. */
++bool muse_wifi_join_saved(void);
++void muse_wifi_drop(void);
+diff --git a/esp32/main/muse_glue.c b/esp32/main/muse_glue.c
+index 6739ed9..47cc7cd 100644
+--- a/esp32/main/muse_glue.c
++++ b/esp32/main/muse_glue.c
+@@ -173,7 +173,7 @@ static void set_fail(const char *why) {
+ static void op_wifi_status(muse_wifi_status_t *out) {
+     memset(out, 0, sizeof(*out));
+ #if CONFIG_MUSE_PHONE_BRIDGE
+-    if (config_is_provisioned()) {
++    if (config_is_provisioned() && !wifi_mgr_is_connected()) {
+         out->state = MUSE_WIFI_OFF;
+         strlcpy(out->detail, "Through Android BLE", sizeof(out->detail));
+         return;
+@@ -304,6 +304,40 @@ static void op_wifi_forget(const char *ssid) {
+     if (found) keeper_kick(KEEP_FORGET);
+ }
+ 
++// Reply images: 1.0.5 keeps Wi-Fi idle after pairing (the chat link goes over
++// the phone), so join the saved network on demand and leave it again after.
++static bool op_wifi_join_saved(void) {
++    if (wifi_mgr_is_connected()) return true;
++    char ssid[MUSE_SSID_MAX + 1] = "";
++    char pass[MUSE_PASS_MAX + 1] = "";
++    op_wifi_get(ssid, pass);
++    if (!ssid[0]) {
++        wifi_known_list_t *list = malloc(sizeof(*list));
++        if (list) {
++            if (wifi_known_load(list) > 0 && list->nets[0].ssid[0]) {
++                strlcpy(ssid, list->nets[0].ssid, sizeof(ssid));
++                strlcpy(pass, list->nets[0].password, sizeof(pass));
++            }
++            wifi_known_wipe(list);
++            free(list);
++        }
++    }
++    bool ok = false;
++    if (ssid[0]) {
++        ESP_LOGI(TAG, "reply image: joining saved Wi-Fi");
++        ok = wifi_mgr_connect(ssid, pass, 15000);
++        ESP_LOGI(TAG, "reply image: Wi-Fi %s", ok ? "joined" : "join failed");
++    } else {
++        ESP_LOGW(TAG, "reply image: no saved Wi-Fi network");
++    }
++    memset(pass, 0, sizeof(pass));
++    return ok;
++}
++
++static void op_wifi_drop(void) {
++    if (wifi_mgr_is_connected()) wifi_mgr_disconnect();
++}
++
+ // Whether ssid is a saved network. Call with s_lock held.
+ static bool saved_locked(const char *ssid) {
+     for (int i = 0; i < s_saved_count; i++) {
+@@ -422,6 +456,8 @@ static const muse_link_ops_t s_ops = {
+     .wifi_nap = op_wifi_nap,
+     .wifi_saved = op_wifi_saved,
+     .wifi_forget = op_wifi_forget,
++    .wifi_join_saved = op_wifi_join_saved,
++    .wifi_drop = op_wifi_drop,
+ };
+ 
+ // ---- Keeper: joins a saved network and applies BLE, on an internal stack ----

@@ -5,18 +5,21 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 保留 1.0.5 全部功能，并加入 **回复图片显示**。
 
 - **回复朗读 / 语音播放（1.0.5 原生）**：伴侣 App 按句合成 TTS → Opus（16 kHz，60 ms / 120 字节帧）→ BLE → 设备端解码 → ES8311 扬声器播放；支持播放中短按 OK 停止、按句段自动跟页。
-- **回复图片显示（新增）**：解析 Muse 回复文本中的 `![alt](url)`、`<img src="...">` 或图片直链（.jpg/.jpeg/.png/.webp/.gif/.bmp），设备用自身 Wi-Fi 下载 baseline JPEG，经 ROM `tjpgd` 分带解码（16 行/带，约 7.7 KB 缓冲）直接绘制到 ST7789 回复文字区域（240×161），支持 1/2、1/4、1/8 缩小；不是 JPEG 或下载失败时回退显示文字。图片显示期间文字暂时隐藏，上下翻页 / 新一轮对话 / 打开菜单时恢复文字。
+- **回复图片显示（新增）**：解析 Muse 回复文本中的 `![alt](url)`、`<img src="...">` 或图片直链（.jpg/.jpeg/.png/.webp/.gif/.bmp），在朗读结束后按需连接已保存的 Wi-Fi，用 `esp_http_client`（crt_bundle 校验 HTTPS）下载 baseline JPEG，经 ROM `tjpgd` 分带解码（16 行/带，约 7.7 KB 缓冲）直接绘制到 ST7789 回复文字区域（240×161），支持 1/2、1/4、1/8 缩小；下载完自动断开 Wi-Fi。不是 JPEG 或下载失败时回退显示文字。图片显示期间文字暂时隐藏、头像切到左上角小头像；上下翻页 / 新一轮对话 / 打开菜单时恢复文字。
 
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
 | `Muse-Passport-1.0.5-image-voice-full.bin` | 8 MB 完整合并镜像（从地址 `0x0` 刷入） |
-| `patch/reply-image.patch` | 相对上游 `664f5c2` 的回复图片源码改动（新增 `muse_passport_image.c/.h`，改动 `muse_ui_passport.c`、`muse_ui.h`、`muse_chat_link.c`、`muse_passport_reader.c`、`CMakeLists.txt`） |
+| `patch/reply-image.patch` | 相对上游 `664f5c2` 的回复图片源码改动（新增 `muse_passport_image.c/.h`，改动 `muse_ui_passport.c`、`muse_ui.h`、`muse_chat_link.c`、`muse_passport_reader.c`、`muse_link.c/.h`、`muse_wifi.h`、`main/muse_glue.c`、`CMakeLists.txt`） |
 
 - 大小：4,001,792 字节
-- SHA-256：`fa7e7073ec3e62f15784b75d50b57e314e5e80d881baef0a2e9c1c5dc06c803c`
+- SHA-256：`47ef7c8b46bffbe0be9584e64bbe1f2e50dfacd12905c5e3cc80c755d4f48f75`
 - 构建：ESP-IDF 6.0.1，`IDF_TARGET=esp32c3`，`PROJECT_VER=1.0.5`，默认配置 `sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-folotoy-passport;devices/sdkconfig.muse-passport-ble`（发布配置，空 SDK token），`CONFIG_MUSE_PHONE_BRIDGE=y`。
+- 修订记录：
+  - 2026-12-27 v2：修复配对后图片不显示——1.0.5 手机桥固件配对后 Wi-Fi 状态恒为 OFF（`muse_glue.c op_wifi_status` 报 "Through Android BLE"），图片模块原先把 `muse_wifi_connected()` 当下载前置条件所以永远不下载。现改为 `muse_wifi_join_saved()` 按需连接已保存 Wi-Fi（配对时由官方 Muse App 写入），朗读结束后下载，完成即断开；`op_wifi_status` 连接期间如实上报；图片模式强制小头像布局避免大头像遮挡。
+  - v1（旧包 SHA-256 `fa7e7073…c803c`）：首版，未修 Wi-Fi 前置问题，配对后不会显示图片。
 
 ## 刷机
 
@@ -37,9 +40,12 @@ esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full.bin
 
 ## 回复图片的使用说明
 
-- 设备需要先联网（Wi-Fi 配置由伴侣 App 完成）才能下载图片；HTTPS 图片经 `esp_crt_bundle` 校验证书。
+- 1.0.5 手机桥固件对话走手机（BLE），设备配对后 Wi-Fi 默认空闲。图片下载前固件会自动用**配对时官方 Muse App 保存的 Wi-Fi** 按需连接（最长等 15 秒），朗读结束才连 Wi-Fi 和下载，下完自动断开；如果保存的 Wi-Fi 改密码/不在范围，图片会失败回退文字。
+- HTTPS 图片经 `esp_crt_bundle` 校验证书；重定向最多 4 次，总下载限时 30 秒。
 - 仅支持 baseline JPEG（PNG/WebP 等 URL 会下载失败并回退为文字）；图片显示区域为 240×161，超出时自动缩小，最小缩小到 1/8 仍放不下则不显示。
+- 图片 URL 从回复的 caption 文本（最多 768 字节）里解析，很长的回复如果图片链接在 768 字节之后会被截断，串口日志会打印 `passport_image: reply has no image link`。
 - 图片由设备直接发起 HTTP(S) 请求，伴侣 App 不参与图片下载。
+- 排障串口日志关键字（tag `passport_image`）：`reply has no image link`（回复里没解析到图片 URL）、`reply image: joining saved Wi-Fi` / `reply image: Wi-Fi joined|join failed`、`reply image: <url>`、`reply image shown|not shown`。
 
 ## 源码补丁
 
