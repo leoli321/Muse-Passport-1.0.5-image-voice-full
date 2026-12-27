@@ -11,8 +11,22 @@ index 90e75a1..0eedfd1 100644
          list(APPEND embed "passport_avatar.rgb565")
      else()
          list(APPEND srcs "muse_ui.c")
+diff --git a/esp32/components/muse/muse_chat.h b/esp32/components/muse/muse_chat.h
+index 127668d..32af28b 100644
+--- a/esp32/components/muse/muse_chat.h
++++ b/esp32/components/muse/muse_chat.h
+@@ -83,6 +83,9 @@ void muse_hatch_turn_audio(const int16_t *pcm, size_t frames);
+ void muse_hatch_turn_end(void);
+ /* Abandons the turn (tap, or barge-in during the reply). */
+ void muse_hatch_turn_cancel(void);
++/* Idle: keeps watching the chat for a reply typed on the phone app and asks
++ * for its picture and speech too. Voice task only. */
++void muse_hatch_idle_tick(void);
+ 
+ typedef enum {
+     MUSE_HATCH_EV_NONE,
 diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
-index 32a0dc0..4904493 100644
+index 32a0dc0..d1c00cb 100644
 --- a/esp32/components/muse/muse_chat_link.c
 +++ b/esp32/components/muse/muse_chat_link.c
 @@ -52,6 +52,7 @@
@@ -23,7 +37,40 @@ index 32a0dc0..4904493 100644
  
  static const char *TAG = "muse_chat_link";
  
-@@ -605,6 +606,7 @@ static bool on_row(const row_t *r)
+@@ -68,6 +69,7 @@ static const char *TAG = "muse_chat_link";
+ #define SEND_WAIT_MS 200               /* the press queues the pre-roll all at once */
+ #endif
+ #define POLL_US 500000                  /* between history polls while nothing's new */
++#define LISTEN_POLL_US 3000000          /* between history polls while idle: replies typed on the phone */
+ #define SETTLE_US 3000000               /* quiet after a reply before the turn ends */
+ #define REPLY_TIMEOUT_US 60000000
+ #define READ_CHARS_PER_S 14             /* caption scroll, about speaking pace */
+@@ -127,6 +129,7 @@ static struct {
+     char error[EV_TEXT];                /* why the turn failed, repeated at the release */
+     char text[TEXT_MAX];
+     char shown[EV_TEXT];
++    int64_t t_listen;                   /* next idle history poll for phone-typed replies */
+ } s_turn;
+ 
+ /* ---- History pages, read in place ---- */
+@@ -506,6 +509,8 @@ static void end_turn(void)
+     s_turn.stage = NULL;
+     s_turn.chunk = NULL;
+     s_turn.phase = T_IDLE;
++    /* Idle keeps watching this conversation for replies typed on the phone. */
++    s_turn.t_listen = (s_turn.marked && s_turn.note_id[0]) ? esp_timer_get_time() + LISTEN_POLL_US : 0;
+ }
+ 
+ static void fail(const char *why)
+@@ -513,6 +518,7 @@ static void fail(const char *why)
+     muse_speech_stop();
+     ESP_LOGW(TAG, "turn failed: %s", why);
+     end_turn();
++    s_turn.t_listen = 0;
+     strlcpy(s_turn.error, why, sizeof(s_turn.error));
+     emit(MUSE_HATCH_EV_ERROR, why);
+ }
+@@ -605,6 +611,7 @@ static bool on_row(const row_t *r)
          return false;   /* still being written; read it again */
      }
      if (r->text[0] && !muse_speech_request(s_turn.note_id,r->msg)) return false;
@@ -31,7 +78,15 @@ index 32a0dc0..4904493 100644
      if (r->text[0]) {
          size_t len = strlen(s_turn.text);
          snprintf(s_turn.text + len, sizeof(s_turn.text) - len, "%s%s", len ? " " : "", r->text);
-@@ -784,6 +786,7 @@ void muse_hatch_turn_begin(void)
+@@ -721,6 +728,7 @@ void muse_hatch_start(void)
+     s_rx[RX_NOTE].cap = sizeof(ack);
+     muse_passport_reader_start();
+     muse_speech_init();
++    ESP_LOGI(TAG, "chat link v4: phone reply watcher on");
+ }
+ 
+ void muse_hatch_status(muse_hatch_status_t *out)
+@@ -784,6 +792,7 @@ void muse_hatch_turn_begin(void)
  {
      muse_speech_reset();
      muse_passport_reader_reset();
@@ -39,6 +94,52 @@ index 32a0dc0..4904493 100644
      end_turn();
      xQueueReset(s_events);
      memset(&s_turn, 0, sizeof(s_turn));
+@@ -870,9 +879,45 @@ void muse_hatch_turn_cancel(void)
+ {
+     muse_speech_stop();
+     end_turn();
++    /* A cancelled turn leaves no reply to listen for. */
++    s_turn.t_listen = 0;
++    s_turn.marked = false;
++    s_turn.note_id[0] = '\0';
+     xQueueReset(s_events);
+ }
+ 
++/*
++ * Idle: a reply to this conversation can also come from the phone app (typed
++ * there, not asked on the Passport). Keep reading the history after the last
++ * note so such a reply is queued for pictures and asked to be spoken too.
++ * Voice task only; runs between turns.
++ */
++void muse_hatch_idle_tick(void)
++{
++    if (s_turn.phase != T_IDLE || !s_turn.marked || !s_turn.note_id[0] || !s_turn.t_listen) return;
++    if (!muse_link_req_ready()) return;
++    int64_t now = esp_timer_get_time();
++    if (received(RX_ROW)) {
++        rx_t *rx = &s_rx[RX_ROW];
++        now = esp_timer_get_time();
++        s_turn.t_listen = now + LISTEN_POLL_US;
++        if (rx->status == 200 && s_row.ok && s_row.found && s_row.seq > s_turn.after) {
++            s_turn.after = s_row.seq;
++            s_turn.t_listen = now + POLL_US;   /* there may be more */
++            if (!strcmp(s_row.event, "message.assistant") && s_row.ready && s_row.text[0]) {
++                ESP_LOGI(TAG, "phone reply: %.80s", s_row.text);
++                muse_speech_request(s_turn.note_id, s_row.msg);
++                muse_passport_image_reply_text(s_row.text);
++            }
++        }
++    }
++    if (s_stream[RX_ROW] && now > s_turn.t_listen + 15LL * 1000000) drop(RX_ROW);   /* stuck request */
++    if (!s_stream[RX_ROW] && !muse_speech_busy() && now >= s_turn.t_listen) {
++        s_turn.t_listen = now + LISTEN_POLL_US;
++        poll_row();
++    }
++}
++
+ muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)
+ {
+     pump();
 diff --git a/esp32/components/muse/muse_link.c b/esp32/components/muse/muse_link.c
 index ce932b7..d298998 100644
 --- a/esp32/components/muse/muse_link.c
@@ -591,7 +692,7 @@ index 0000000..2701325
 +#endif
 \ No newline at end of file
 diff --git a/esp32/components/muse/muse_passport_reader.c b/esp32/components/muse/muse_passport_reader.c
-index 0f8f2a4..4de9d5e 100644
+index 0f8f2a4..5522a3d 100644
 --- a/esp32/components/muse/muse_passport_reader.c
 +++ b/esp32/components/muse/muse_passport_reader.c
 @@ -13,6 +13,7 @@
@@ -602,7 +703,20 @@ index 0f8f2a4..4de9d5e 100644
  
  #define BODY_MAX 1536
  #define POLL_US 2000000
-@@ -219,6 +220,7 @@ void muse_passport_reader_note(const char *identifier)
+@@ -135,6 +136,12 @@ static void reader_task(void *arg)
+             if (done && valid && gen == generation && rev == revision) {
+                 muse_passport_page_t page = {0};
+                 if (parse_snapshot(body, &page)) {
++                    static char seen[96];
++                    if (strncmp(seen, page.text, sizeof(seen) - 1) != 0) {
++                        strlcpy(seen, page.text, sizeof(seen));
++                        ESP_LOGI(TAG, "page %d/%d %s ready=%d: %.80s", page.page, page.pages,
++                                 page.assistant ? "reply" : "user", (int)page.ready, page.text);
++                    }
+                     portENTER_CRITICAL(&s_lock);
+                     if (gen == s_reader.generation && rev == s_reader.revision) s_reader.page = page;
+                     portEXIT_CRITICAL(&s_lock);
+@@ -219,6 +226,7 @@ void muse_passport_reader_note(const char *identifier)
  
  void muse_passport_reader_step(int direction)
  {
@@ -758,6 +872,19 @@ index 9119c49..3a66e7a 100644
  bool muse_ui_dark(void) { return s_dark; }
  void muse_ui_show_face(void) { if (s_ready) muse_menu_close(); }
  void muse_ui_set_swipe_enabled(bool enabled) { (void)enabled; }
+diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
+index a1724aa..f516261 100644
+--- a/esp32/components/muse/muse_voice.c
++++ b/esp32/components/muse/muse_voice.c
+@@ -859,6 +859,8 @@ static void voice_task(void *arg)
+             }
+             /* The 20 ms read paces this loop. */
+             idle_capture();
++            /* Replies typed on the phone app: speak and picture them too. */
++            muse_hatch_idle_tick();
+             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
+                 continue;
+             }
 diff --git a/esp32/components/muse/muse_wifi.h b/esp32/components/muse/muse_wifi.h
 index 304059b..8250fdc 100644
 --- a/esp32/components/muse/muse_wifi.h
