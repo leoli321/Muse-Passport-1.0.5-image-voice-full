@@ -1,0 +1,668 @@
+diff --git a/esp32/components/muse/CMakeLists.txt b/esp32/components/muse/CMakeLists.txt
+index 90e75a1..0eedfd1 100644
+--- a/esp32/components/muse/CMakeLists.txt
++++ b/esp32/components/muse/CMakeLists.txt
+@@ -43,7 +43,7 @@ if(CONFIG_MUSE_ENABLED)
+         "muse_link.c"
+         "muse_ble.c")
+     if(CONFIG_MUSE_BOARD_FOLOTOY_PASSPORT)
+-        list(APPEND srcs "muse_ui_passport.c" "passport_avatar.c" "fonts/passport_font_16.c")
++        list(APPEND srcs "muse_ui_passport.c" "passport_avatar.c" "fonts/passport_font_16.c" "muse_passport_image.c")
+         list(APPEND embed "passport_avatar.rgb565")
+     else()
+         list(APPEND srcs "muse_ui.c")
+diff --git a/esp32/components/muse/muse_chat_link.c b/esp32/components/muse/muse_chat_link.c
+index 32a0dc0..4904493 100644
+--- a/esp32/components/muse/muse_chat_link.c
++++ b/esp32/components/muse/muse_chat_link.c
+@@ -52,6 +52,7 @@
+ #include "muse_passport_reader.h"
+ #include "muse_wifi.h"
+ #include "muse_speech.h"
++#include "muse_passport_image.h"
+ 
+ static const char *TAG = "muse_chat_link";
+ 
+@@ -605,6 +606,7 @@ static bool on_row(const row_t *r)
+         return false;   /* still being written; read it again */
+     }
+     if (r->text[0] && !muse_speech_request(s_turn.note_id,r->msg)) return false;
++    muse_passport_image_reply_text(r->text);
+     if (r->text[0]) {
+         size_t len = strlen(s_turn.text);
+         snprintf(s_turn.text + len, sizeof(s_turn.text) - len, "%s%s", len ? " " : "", r->text);
+@@ -784,6 +786,7 @@ void muse_hatch_turn_begin(void)
+ {
+     muse_speech_reset();
+     muse_passport_reader_reset();
++    muse_passport_image_hide();
+     end_turn();
+     xQueueReset(s_events);
+     memset(&s_turn, 0, sizeof(s_turn));
+diff --git a/esp32/components/muse/muse_passport_image.c b/esp32/components/muse/muse_passport_image.c
+new file mode 100644
+index 0000000..788b1c1
+--- /dev/null
++++ b/esp32/components/muse/muse_passport_image.c
+@@ -0,0 +1,446 @@
++/* SPDX-License-Identifier: Apache-2.0
++ *
++ * Reply images for the FoloToy AI Passport.
++ *
++ * The Passport has no PSRAM: a full 240x320 RGB565 frame is 150 KB and does
++ * not fit next to LVGL, BLE and the audio pipeline. This module therefore
++ * never holds a whole image: it streams a baseline JPEG from HTTP(S) over the
++ * device's own Wi-Fi through the ROM tjpgd decoder, converts one MCU band at
++ * a time into a 16-row RGB565 strip (~7.7 KB) and hands that strip straight
++ * to the ST7789 panel with the LVGL lock held, in the screen area the reply
++ * text normally uses (the text label is hidden while the picture is up).
++ *
++ * The URL comes from the reply Markdown that the phone bridge already
++ * delivers for the reader (/passport/reader and /chat/history rows keep
++ * ![alt](url), <img src=...> and bare picture links). */
++#include "muse_passport_image.h"
++
++#if CONFIG_MUSE_PHONE_BRIDGE && CONFIG_MUSE_BOARD_FOLOTOY_PASSPORT
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "esp_crt_bundle.h"
++#include "esp_heap_caps.h"
++#include "esp_http_client.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "freertos/task.h"
++#include "rom/tjpgd.h"
++#include "esp_lcd_panel_ops.h"
++
++#include "bsp_display.h"
++#include "muse_board.h"
++#include "muse_ui.h"
++#include "muse_wifi.h"
++
++static const char *TAG = "passport_image";
++
++#define IMG_AREA_X      MUSE_UI_PASSPORT_IMAGE_X
++#define IMG_AREA_Y      MUSE_UI_PASSPORT_IMAGE_Y
++#define IMG_AREA_W      MUSE_UI_PASSPORT_IMAGE_W
++#define IMG_AREA_H      MUSE_UI_PASSPORT_IMAGE_H
++#define IMG_URL_MAX     400
++#define IMG_STACK       8192
++#define IMG_POOL        3100            /* work pool for the ROM JPEG decoder */
++#define IMG_BAND_ROWS   16              /* one 16x16 MCU row of the strip */
++#define IMG_DEADLINE_US (30LL * 1000000)
++
++static SemaphoreHandle_t s_mutex;
++static TaskHandle_t s_task;
++static volatile uint32_t s_hide_gen;    /* bumped by hide(): drops/takes down */
++
++/* Guarded by s_mutex. */
++static char s_pending[IMG_URL_MAX];
++static bool s_has_pending;
++static uint32_t s_pending_gen;
++static char s_last[IMG_URL_MAX];
++static bool s_showing;
++static uint32_t s_shown_gen;
++
++/* ---- Reply Markdown -> image URL ------------------------------------------- */
++
++static const char *find_ci(const char *hay, const char *needle)
++{
++    size_t n = strlen(needle);
++    for (; *hay; hay++) {
++        if (strncasecmp(hay, needle, n) == 0) return hay;
++    }
++    return NULL;
++}
++
++static bool is_http_url(const char *u)
++{
++    return strncasecmp(u, "http://", 7) == 0 || strncasecmp(u, "https://", 8) == 0;
++}
++
++/* Copies up to a delimiter that ends a URL inside Markdown or HTML. */
++static bool copy_url(const char *p, char *out, size_t cap)
++{
++    size_t n = 0;
++    while (*p && !strchr(" \t\r\n)\"'<>", *p)) {
++        if (n + 1 >= cap) return false;
++        out[n++] = *p++;
++    }
++    out[n] = '\0';
++    return n > 0;
++}
++
++static bool has_image_ext(const char *u)
++{
++    static const char *const exts[] = { ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp" };
++    size_t len = strcspn(u, "?#");
++    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
++        size_t e = strlen(exts[i]);
++        if (len > e && strncasecmp(u + len - e, exts[i], e) == 0) return true;
++    }
++    return false;
++}
++
++/* First picture URL in reply text: ![alt](url), <img src="url"> or a bare link. */
++static bool extract_image_url(const char *text, char *out, size_t cap)
++{
++    if (!text || !*text) return false;
++    char tmp[IMG_URL_MAX];
++    for (const char *p = text; (p = strstr(p, "![")) != NULL; p += 2) {
++        const char *q = strstr(p + 2, "](");
++        if (!q) break;
++        q += 2;
++        while (*q == ' ' || *q == '<') q++;
++        if (copy_url(q, tmp, sizeof(tmp)) && is_http_url(tmp) && strlen(tmp) < cap) {
++            strlcpy(out, tmp, cap);
++            return true;
++        }
++    }
++    for (const char *p = text; (p = find_ci(p, "<img")) != NULL; p += 4) {
++        const char *s = find_ci(p, "src=");
++        if (!s) break;
++        s += 4;
++        if (*s == '"' || *s == '\'') s++;
++        if (copy_url(s, tmp, sizeof(tmp)) && is_http_url(tmp) && strlen(tmp) < cap) {
++            strlcpy(out, tmp, cap);
++            return true;
++        }
++    }
++    for (const char *p = text; (p = find_ci(p, "http")) != NULL; p += 4) {
++        if (!is_http_url(p)) continue;
++        if (copy_url(p, tmp, sizeof(tmp)) && has_image_ext(tmp) && strlen(tmp) < cap) {
++            strlcpy(out, tmp, cap);
++            return true;
++        }
++    }
++    return false;
++}
++
++/* ---- Streaming JPEG -> panel bands ----------------------------------------- */
++
++typedef struct {
++    esp_http_client_handle_t http;
++    uint16_t *band;         /* IMG_BAND_ROWS x IMG_AREA_W, RGB565 high byte first */
++    int band_y;             /* first row of the strip being filled */
++    int band_rows;          /* rows of that strip already written */
++    int cur_band;           /* strip index (rect->top / IMG_BAND_ROWS) */
++    int x0, y0;             /* top-left of the picture on the panel */
++    int out_w, out_h;       /* scaled picture size */
++    uint32_t gen;           /* hide generation this picture belongs to */
++    int64_t deadline;
++    bool entered;           /* reply text hidden, panel free for the picture */
++    bool cancelled;
++} draw_t;
++
++static UINT jpeg_in(JDEC *jd, BYTE *buf, UINT len)
++{
++    draw_t *d = jd->device;
++    if (esp_timer_get_time() > d->deadline) return 0;
++    UINT got = 0;
++    if (buf) {
++        while (got < len) {
++            int n = esp_http_client_read(d->http, (char *)buf + got, (int)(len - got));
++            if (n <= 0) break;
++            got += (UINT)n;
++        }
++        return got;
++    }
++    /* Skip: drain into the band buffer, which is free between output calls. */
++    uint8_t *tmp = (uint8_t *)d->band;
++    const UINT cap = IMG_BAND_ROWS * IMG_AREA_W * sizeof(uint16_t);
++    while (got < len) {
++        UINT chunk = len - got;
++        if (chunk > cap) chunk = cap;
++        int n = esp_http_client_read(d->http, (char *)tmp, (int)chunk);
++        if (n <= 0) break;
++        got += (UINT)n;
++    }
++    return got;
++}
++
++static bool flush_band(draw_t *d)
++{
++    if (d->band_rows <= 0) return true;
++    if (muse_board->display_lock(1000)) {
++        esp_lcd_panel_handle_t panel = bsp_display_panel();
++        if (panel) {
++            esp_lcd_panel_draw_bitmap(panel, d->x0, d->y0 + d->band_y,
++                                      d->x0 + d->out_w, d->y0 + d->band_y + d->band_rows, d->band);
++        }
++        muse_board->display_unlock();
++        d->band_rows = 0;
++        return panel != NULL;
++    }
++    ESP_LOGW(TAG, "display lock timeout");
++    d->cancelled = true;
++    return false;
++}
++
++static UINT jpeg_out(JDEC *jd, void *bitmap, JRECT *rect)
++{
++    draw_t *d = jd->device;
++    if (d->cancelled) return 0;
++    if ((uint32_t)s_hide_gen != d->gen) {
++        d->cancelled = true;
++        return 0;
++    }
++    int w = rect->right - rect->left + 1;
++    int h = rect->bottom - rect->top + 1;
++    int band = rect->top / IMG_BAND_ROWS;
++    if (band != d->cur_band) {
++        memset(d->band, 0, (size_t)IMG_BAND_ROWS * IMG_AREA_W * sizeof(uint16_t));
++        d->cur_band = band;
++        d->band_y = band * IMG_BAND_ROWS;
++        d->band_rows = 0;
++    }
++    const uint8_t *rgb = bitmap;
++    for (int y = 0; y < h; y++) {
++        uint16_t *row = d->band + (size_t)(rect->top + y - d->band_y) * IMG_AREA_W + rect->left;
++        for (int x = 0; x < w; x++, rgb += 3) {
++            uint16_t px = (uint16_t)(((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3));
++            row[x] = (uint16_t)((px >> 8) | (px << 8));
++        }
++    }
++    int last = rect->bottom - d->band_y + 1;
++    if (last > d->band_rows) d->band_rows = last;
++    /* The strip is complete at the end of its last MCU row (or of the picture). */
++    int next = rect->bottom + 1;
++    if (next % IMG_BAND_ROWS == 0 || next >= d->out_h) {
++        if (!flush_band(d)) return 0;
++    }
++    return 1;
++}
++
++static bool enter_ui(draw_t *d)
++{
++    if (!muse_board->display_lock(-1)) return false;
++    bool ok = muse_ui_passport_image_enter();
++    muse_board->display_unlock();
++    d->entered = ok;
++    return ok;
++}
++
++static void leave_ui(draw_t *d)
++{
++    if (!d->entered) return;
++    if (muse_board->display_lock(-1)) {
++        muse_ui_passport_image_leave();
++        muse_board->display_unlock();
++    }
++    d->entered = false;
++}
++
++/* Downloads and draws one picture. On success the UI stays in image mode. */
++static bool show_url(const char *url, uint32_t gen)
++{
++    if (!muse_wifi_connected()) {
++        ESP_LOGW(TAG, "reply image not fetched: device Wi-Fi is not connected");
++        return false;
++    }
++    ESP_LOGI(TAG, "reply image: %.120s (heap %u, largest %u)",
++             url, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
++
++    draw_t *d = calloc(1, sizeof(*d));
++    if (!d) return false;
++    d->cur_band = -1;
++    d->gen = gen;
++    d->deadline = esp_timer_get_time() + IMG_DEADLINE_US;
++
++    const esp_http_client_config_t cfg = {
++        .url = url,
++        .crt_bundle_attach = esp_crt_bundle_attach,
++        .timeout_ms = 15000,
++        .buffer_size = 1024,
++        .buffer_size_tx = 512,
++        .max_redirection_count = 4,
++    };
++    d->http = esp_http_client_init(&cfg);
++    bool ok = false;
++    void *pool = NULL;
++    JDEC jd;
++    JRESULT rc = JDR_INP;
++    int status = 0;
++    if (!d->http) {
++        ESP_LOGW(TAG, "http client alloc failed");
++        goto out;
++    }
++    esp_err_t err = esp_http_client_open(d->http, 0);
++    if (err != ESP_OK) {
++        ESP_LOGW(TAG, "connect failed: %s", esp_err_to_name(err));
++        goto out;
++    }
++    esp_http_client_fetch_headers(d->http);
++    status = esp_http_client_get_status_code(d->http);
++    if (status != 200) {
++        ESP_LOGW(TAG, "image server answered HTTP %d", status);
++        goto out;
++    }
++    /* Allocated before jd_prepare: the decoder also borrows it to skip
++     * metadata segments it does not need. */
++    d->band = malloc((size_t)IMG_BAND_ROWS * IMG_AREA_W * sizeof(uint16_t));
++    if (!d->band) {
++        ESP_LOGW(TAG, "no memory for the band buffer");
++        goto out;
++    }
++    pool = malloc(IMG_POOL);
++    if (!pool) {
++        ESP_LOGW(TAG, "no memory for the JPEG pool");
++        goto out;
++    }
++    rc = jd_prepare(&jd, jpeg_in, pool, IMG_POOL, d);
++    if (rc != JDR_OK) {
++        ESP_LOGW(TAG, "not a readable JPEG (rc %d)", (int)rc);
++        goto out;
++    }
++    int scale = 0;
++    while (scale < 3 && ((int)(jd.width >> scale) > IMG_AREA_W || (int)(jd.height >> scale) > IMG_AREA_H)) {
++        scale++;
++    }
++    int w = (int)(jd.width >> scale), h = (int)(jd.height >> scale);
++    if (w > IMG_AREA_W || h > IMG_AREA_H || w < 8 || h < 8) {
++        ESP_LOGW(TAG, "JPEG %ux%u does not fit the %dx%d reply area", (unsigned)jd.width, (unsigned)jd.height,
++                 IMG_AREA_W, IMG_AREA_H);
++        goto out;
++    }
++    d->out_w = w;
++    d->out_h = h;
++    d->x0 = IMG_AREA_X + (IMG_AREA_W - w) / 2;
++    d->y0 = IMG_AREA_Y + (IMG_AREA_H - h) / 2;
++    if (s_hide_gen != gen) goto out;
++    if (!enter_ui(d)) {
++        ESP_LOGW(TAG, "reply area is not available (screen asleep)");
++        goto out;
++    }
++    ESP_LOGI(TAG, "drawing %dx%d JPEG (%dx%d shown, 1/%d) at y=%d", (unsigned)jd.width,
++             (unsigned)jd.height, w, h, 1 << scale, d->y0);
++    rc = jd_decomp(&jd, jpeg_out, (BYTE)scale);
++    if (rc != JDR_OK || (uint32_t)s_hide_gen != gen || d->cancelled) {
++        ESP_LOGW(TAG, "JPEG draw %s (rc %d)", d->cancelled ? "cancelled" : "incomplete", (int)rc);
++        goto out;
++    }
++    ok = true;
++out:
++    if (!ok) leave_ui(d);
++    free(d->band);
++    free(pool);
++    if (d->http) esp_http_client_cleanup(d->http);
++    free(d);
++    ESP_LOGI(TAG, "reply image %s (heap %u)", ok ? "shown" : "not shown",
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
++    return ok;
++}
++
++/* ---- Task ------------------------------------------------------------------ */
++
++static void restore_ui(void)
++{
++    if (muse_board->display_lock(-1)) {
++        muse_ui_passport_image_leave();
++        muse_board->display_unlock();
++    }
++}
++
++static void image_task(void *arg)
++{
++    (void)arg;
++    for (;;) {
++        char url[IMG_URL_MAX] = "";
++        uint32_t gen = 0;
++        bool have = false, restore = false;
++        xSemaphoreTake(s_mutex, portMAX_DELAY);
++        if (s_showing && s_shown_gen != s_hide_gen) {
++            s_showing = false;
++            restore = true;
++        }
++        if (s_has_pending) {
++            if (s_pending_gen == s_hide_gen) {
++                strlcpy(url, s_pending, sizeof(url));
++                gen = s_pending_gen;
++                have = true;
++            }
++            s_has_pending = false;
++        }
++        xSemaphoreGive(s_mutex);
++
++        if (restore) restore_ui();
++        if (have) {
++            if (show_url(url, gen)) {
++                xSemaphoreTake(s_mutex, portMAX_DELAY);
++                if (s_hide_gen == gen) {
++                    s_showing = true;
++                    s_shown_gen = gen;
++                }
++                bool stale = s_hide_gen != gen;
++                xSemaphoreGive(s_mutex);
++                if (stale) restore_ui();
++            }
++            continue;
++        }
++        if (!restore) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
++    }
++}
++
++/* ---- Public ---------------------------------------------------------------- */
++
++void muse_passport_image_start(void)
++{
++    if (s_task) return;
++    if (!s_mutex) s_mutex = xSemaphoreCreateMutex();
++    if (!s_mutex) return;
++    if (xTaskCreate(image_task, "passport_img", IMG_STACK, NULL, 2, &s_task) != pdPASS) {
++        s_task = NULL;
++        ESP_LOGE(TAG, "image task allocation failed");
++    }
++}
++
++void muse_passport_image_reply_text(const char *text)
++{
++    char url[IMG_URL_MAX];
++    if (!s_task || !extract_image_url(text, url, sizeof(url))) return;
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    bool dup = strcmp(url, s_last) == 0;
++    if (!dup) {
++        strlcpy(s_last, url, sizeof(s_last));
++        strlcpy(s_pending, url, sizeof(s_pending));
++        s_pending_gen = s_hide_gen;
++        s_has_pending = true;
++    }
++    xSemaphoreGive(s_mutex);
++    if (dup) return;
++    ESP_LOGI(TAG, "reply image queued");
++    xTaskNotifyGive(s_task);
++}
++
++void muse_passport_image_hide(void)
++{
++    if (!s_mutex) return;
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    s_has_pending = false;
++    s_last[0] = '\0';
++    s_hide_gen++;
++    xSemaphoreGive(s_mutex);
++    if (s_task) xTaskNotifyGive(s_task);
++}
++
++#endif /* CONFIG_MUSE_PHONE_BRIDGE && CONFIG_MUSE_BOARD_FOLOTOY_PASSPORT */
+\ No newline at end of file
+diff --git a/esp32/components/muse/muse_passport_image.h b/esp32/components/muse/muse_passport_image.h
+new file mode 100644
+index 0000000..2701325
+--- /dev/null
++++ b/esp32/components/muse/muse_passport_image.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/* Reply images on the FoloToy AI Passport (no PSRAM, phone bridge build).
++ *
++ * Muse replies arrive as Markdown on the phone bridge. An image link in the
++ * reply (![alt](https://...), <img src="..."> or a bare picture URL) is
++ * downloaded over the device's own Wi-Fi and decoded band by band with the
++ * ROM JPEG decoder onto the panel, in the area the reply text uses. */
++#pragma once
++
++#include <stdbool.h>
++#include "sdkconfig.h"
++
++#if CONFIG_MUSE_PHONE_BRIDGE && CONFIG_MUSE_BOARD_FOLOTOY_PASSPORT
++
++/* Starts the image task once the display is up. */
++void muse_passport_image_start(void);
++/* Scans one reply row's Markdown for an image URL and queues it for display.
++ * Safe from any task; takes no locks the caller's task holds. */
++void muse_passport_image_reply_text(const char *text);
++/* Drops a queued image and takes down one on screen, restoring the text UI. */
++void muse_passport_image_hide(void);
++
++#else
++
++static inline void muse_passport_image_start(void) {}
++static inline void muse_passport_image_reply_text(const char *text) { (void)text; }
++static inline void muse_passport_image_hide(void) {}
++
++#endif
+\ No newline at end of file
+diff --git a/esp32/components/muse/muse_passport_reader.c b/esp32/components/muse/muse_passport_reader.c
+index 0f8f2a4..4de9d5e 100644
+--- a/esp32/components/muse/muse_passport_reader.c
++++ b/esp32/components/muse/muse_passport_reader.c
+@@ -13,6 +13,7 @@
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "muse_link.h"
++#include "muse_passport_image.h"
+ 
+ #define BODY_MAX 1536
+ #define POLL_US 2000000
+@@ -219,6 +220,7 @@ void muse_passport_reader_note(const char *identifier)
+ 
+ void muse_passport_reader_step(int direction)
+ {
++    muse_passport_image_hide();   /* flipping pages goes back to the text */
+     portENTER_CRITICAL(&s_lock);
+     s_reader.following = false;
+     s_reader.revision++;
+diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
+index 8a0a7c2..ac0533e 100644
+--- a/esp32/components/muse/muse_ui.h
++++ b/esp32/components/muse/muse_ui.h
+@@ -52,3 +52,16 @@ void muse_ui_camera_hint(bool visible);
+ 
+ /* Bench testing, from any task: streams the screen over USB serial. */
+ void muse_ui_request_snapshot(void);
++
++/*
++ * Reply images on the portrait Passport UI. The picture is drawn straight to
++ * the panel by the caller, with the display lock held, inside this area (the
++ * reply text area; the text label is hidden meanwhile). enter() returns false
++ * when the screen is asleep or before the UI is up.
++ */
++#define MUSE_UI_PASSPORT_IMAGE_X 0
++#define MUSE_UI_PASSPORT_IMAGE_Y 108
++#define MUSE_UI_PASSPORT_IMAGE_W 240
++#define MUSE_UI_PASSPORT_IMAGE_H 161
++bool muse_ui_passport_image_enter(void);
++void muse_ui_passport_image_leave(void);
+diff --git a/esp32/components/muse/muse_ui_passport.c b/esp32/components/muse/muse_ui_passport.c
+index 9119c49..688abcc 100644
+--- a/esp32/components/muse/muse_ui_passport.c
++++ b/esp32/components/muse/muse_ui_passport.c
+@@ -17,6 +17,7 @@
+ #include "muse_link.h"
+ #include "muse_menu.h"
+ #include "muse_passport_reader.h"
++#include "muse_passport_image.h"
+ #include "muse_settings.h"
+ #include "muse_state.h"
+ #include "muse_locale.h"
+@@ -32,6 +33,9 @@ static int s_preview = -1;
+ static int s_brightness = -1;
+ static bool s_ready;
+ static bool s_reader_visible;
++/* A reply image is drawn straight to the panel over the reply area; the text
++ * label stays hidden until the image module leaves (muse_ui_passport_image_leave). */
++static bool s_image_mode;
+ static lv_font_t s_text_font;
+ LV_FONT_DECLARE(passport_font_16);
+ 
+@@ -87,6 +91,7 @@ static void frame(lv_timer_t *timer)
+     static bool previous_menu;
+     static int menu_probe;
+     if (menu && !previous_menu) menu_probe = 10;
++    if (menu && !previous_menu && s_image_mode) muse_passport_image_hide();
+     if (menu_probe && --menu_probe == 0) {
+         ESP_LOGI(TAG, "menu stack free=%u heap=%u largest=%u",
+                  (unsigned)uxTaskGetStackHighWaterMark(NULL),
+@@ -108,9 +113,11 @@ static void frame(lv_timer_t *timer)
+     bool reading = mode != MUSE_MODE_LISTENING && mode != MUSE_MODE_OFF
+                 && muse_passport_reader_page(&page);
+     bool changed;
+-    if (reading) {
++    if (reading && !s_image_mode) {
+         snprintf(caption, sizeof(caption), "%s", page.text);
+         changed = strcmp(lv_label_get_text(s_reply), caption) != 0;
++    } else if (s_image_mode) {
++        changed = false;   /* the reply area belongs to the picture */
+     } else {
+         if (s_reader_visible) s_caption_version = UINT32_MAX;
+         changed = muse_state_caption(caption, sizeof(caption), &s_caption_version);
+@@ -125,7 +132,7 @@ static void frame(lv_timer_t *timer)
+     }
+     lv_obj_set_pos(s_reply, 20, reading ? 108 : 213);
+     lv_obj_set_height(s_reply, reading ? 161 : 64);
+-    lv_obj_set_flag(s_page_info, LV_OBJ_FLAG_HIDDEN, !reading);
++    lv_obj_set_flag(s_page_info, LV_OBJ_FLAG_HIDDEN, !reading || s_image_mode);
+     if (changed) {
+         uint32_t at = 0;
+         while (caption[at]) {
+@@ -137,7 +144,7 @@ static void frame(lv_timer_t *timer)
+         }
+         set_text(s_reply, caption);
+     }
+-    if (!reading && mode == MUSE_MODE_IDLE && !lv_label_get_text(s_reply)[0]) {
++    if (!reading && !s_image_mode && mode == MUSE_MODE_IDLE && !lv_label_get_text(s_reply)[0]) {
+         set_text(s_reply, "按住 OK，和我说话吧");
+     }
+     muse_power_t power = muse_state_power();
+@@ -216,10 +223,35 @@ esp_err_t muse_ui_start(void)
+     }
+     s_ready = true;
+     muse_board->display_unlock();
++    muse_passport_image_start();
+     ESP_LOGI(TAG, "portrait UI ready; %d text lines, ROM avatar frames", lines);
+     return ESP_OK;
+ }
+ 
++/* A reply image takes over the reply area until the image module leaves.
++ * Called with the display lock held, from the image task. */
++bool muse_ui_passport_image_enter(void)
++{
++    if (!s_ready || s_dark) return false;
++    s_image_mode = true;
++    lv_obj_add_flag(s_reply, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(s_page_info, LV_OBJ_FLAG_HIDDEN);
++    lv_label_set_text(s_reply, "");
++    /* Paint the freed reply area black now, before the caller draws into it. */
++    lv_refr_now(NULL);
++    return true;
++}
++
++void muse_ui_passport_image_leave(void)
++{
++    if (!s_image_mode) return;
++    s_image_mode = false;
++    s_caption_version = UINT32_MAX;
++    lv_obj_remove_flag(s_reply, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_invalidate(s_reply);
++    lv_refr_now(NULL);
++}
++
+ bool muse_ui_dark(void) { return s_dark; }
+ void muse_ui_show_face(void) { if (s_ready) muse_menu_close(); }
+ void muse_ui_set_swipe_enabled(bool enabled) { (void)enabled; }
