@@ -1,5 +1,5 @@
 diff --git a/android/app/build.gradle b/android/app/build.gradle
-index adaeadd..9a5ab5a 100644
+index adaeadd..d829611 100644
 --- a/android/app/build.gradle
 +++ b/android/app/build.gradle
 @@ -11,8 +11,8 @@ android {
@@ -8,8 +8,8 @@ index adaeadd..9a5ab5a 100644
          targetSdk 35
 -        versionCode 9
 -        versionName '1.0.5'
-+        versionCode 16
-+        versionName '1.0.11'
++        versionCode 17
++        versionName '1.0.12'
          ndk { abiFilters 'arm64-v8a' }
          externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
      }
@@ -151,7 +151,7 @@ index 0000000..a56da7b
 +}
 diff --git a/android/app/src/main/java/ai/muse/passport/ReplyAudio.java b/android/app/src/main/java/ai/muse/passport/ReplyAudio.java
 new file mode 100644
-index 0000000..6c857bd
+index 0000000..bfc4de5
 --- /dev/null
 +++ b/android/app/src/main/java/ai/muse/passport/ReplyAudio.java
 @@ -0,0 +1,118 @@
@@ -192,7 +192,7 @@ index 0000000..6c857bd
 +    private static void download(String url,File file,Check check,CallHolder calls) throws Exception {
 +        // The app allows no cleartext traffic.
 +        if(url.regionMatches(true,0,"http://",0,7))url="https://"+url.substring(7);
-+        Call call=CLIENT.newCall(new Request.Builder().url(url).header("User-Agent","Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.11")
++        Call call=CLIENT.newCall(new Request.Builder().url(url).header("User-Agent","Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.12")
 +                .header("Accept","audio/*,*/*;q=0.8").build());
 +        calls.set(call);
 +        try(Response response=call.execute()) {
@@ -275,7 +275,7 @@ index 0000000..6c857bd
 +}
 diff --git a/android/app/src/main/java/ai/muse/passport/ReplyImage.java b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
 new file mode 100644
-index 0000000..c1163f1
+index 0000000..830dbd6
 --- /dev/null
 +++ b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
 @@ -0,0 +1,155 @@
@@ -349,7 +349,7 @@ index 0000000..c1163f1
 +        try {
 +            Request req = new Request.Builder()
 +                    .url(u)
-+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.11")
++                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.12")
 +                    .header("Accept", "image/*,*/*;q=0.8")
 +                    .build();
 +            try (Response resp = CLIENT.newCall(req).execute()) {
@@ -660,7 +660,7 @@ index 0000000..131f5a4
 +    except Exception as error:
 +        LOG.note("无法解析的消息：%s" % type(error).__name__)
 diff --git a/android/app/src/main/python/passport_bridge.py b/android/app/src/main/python/passport_bridge.py
-index e3dab48..28d3c42 100644
+index e3dab48..8a595ee 100644
 --- a/android/app/src/main/python/passport_bridge.py
 +++ b/android/app/src/main/python/passport_bridge.py
 @@ -8,6 +8,7 @@ import json
@@ -759,7 +759,7 @@ index e3dab48..28d3c42 100644
          root = (self.credentials.get("api_url_v2") or "https://api.muse.ai").rstrip("/")
          result = json.loads(await asyncio.to_thread(self.network.http, method, root + path,
 -            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.2"}),
-+            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.11"}),
++            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.12"}),
              compact(body) if body is not None else ""))
          try:
              payload = json.loads(result["body"])
@@ -778,7 +778,7 @@ index e3dab48..28d3c42 100644
              elif kind in (OPEN, DATA, CANCEL):
                  try:
 diff --git a/android/app/src/main/python/reply_cache.py b/android/app/src/main/python/reply_cache.py
-index 8c37524..94ea984 100644
+index 8c37524..35e8328 100644
 --- a/android/app/src/main/python/reply_cache.py
 +++ b/android/app/src/main/python/reply_cache.py
 @@ -1,10 +1,60 @@
@@ -851,7 +851,7 @@ index 8c37524..94ea984 100644
 +        row = self.rows.get(identifier)
 +        if not row or row["event_name"] != "message.assistant":
 +            return
-+        for field, kind, placeholder in (("audio", AUDIO, AUDIO_ONLY), ("image_file", IMAGE, IMAGE_ONLY)):
++        for field, kind in (("audio", AUDIO), ("image_file", IMAGE)):
 +            found = find_media(kind, payload)
 +            if not found:
 +                continue
@@ -860,9 +860,9 @@ index 8c37524..94ea984 100644
 +                    if isinstance(other.get(field), bytes):
 +                        del other[field]
 +            row[field] = found
-+            if row["display_text_ready"] and not row["display_text"]:
-+                # The device ignores replies without text.
-+                row["display_text"] = row["reader_text"] = placeholder
++        if row["display_text_ready"] and not row["display_text"] and ("audio" in row or "image_file" in row):
++            # The device ignores replies without text.
++            row["display_text"] = row["reader_text"] = AUDIO_ONLY if "audio" in row else IMAGE_ONLY
 +
      def feed(self, data):
          self.buffer.extend(data)
@@ -881,13 +881,26 @@ index 8c37524..94ea984 100644
              if item.get("type") != "event":
                  continue
              payload = item.get("payload") or {}
-@@ -98,26 +169,50 @@ class ReplyCache:
+@@ -88,6 +159,10 @@ class ReplyCache:
+                 continue
+             parent = payload.get("reply_to_message_id") or payload.get("parent_message_id") or ""
+             text = payload.get("display_text") or payload.get("content") or ""
++            if isinstance(text, list):      # typed parts: [{"type": "text", "text": ...}, {"type": "audio", ...}]
++                text = "\n".join(part["text"] for part in text if isinstance(part, dict) and isinstance(part.get("text"), str))
++            elif not isinstance(text, str):
++                text = ""
+             if event in ("message.user", "message.assistant"):
+                 self._row(identifier, event, text, payload.get("display_text_ready") is not False, parent)
+             elif event == "delta.message_start":
+@@ -98,26 +173,52 @@ class ReplyCache:
              elif event == "delta.message_done":
                  old = self.rows.get(identifier, {})
                  self._row(identifier, "message.assistant", text or old.get("reader_text", old.get("display_text", "")), True, parent)
 +            elif (event.startswith(("message.", "delta.")) and "user" not in event
 +                  and payload.get("role") != "user" and (find_media(AUDIO, payload) or find_media(IMAGE, payload))):
-+                self._row(identifier, "message.assistant", text, True, parent)
++                # An attachment must not finish a reply that is still being written.
++                ready = self.rows.get(identifier, {}).get("display_text_ready", event.startswith("message."))
++                self._row(identifier, "message.assistant", "" if identifier in self.rows else text, ready, parent)
 +            if event.startswith(("message.", "delta.")) and event != "delta.text_append":
 +                self._media(identifier, payload)
              if self.diagnostic and self.note_id and event in ("message.user", "message.assistant", "delta.message_start", "delta.message_done"):
@@ -936,7 +949,7 @@ index 8c37524..94ea984 100644
          if "after_seq" not in query:
              # Mark the start of this turn, rather than a user event which can
              # arrive before the upload ACK and the firmware's first poll.
-@@ -127,42 +222,50 @@ class ReplyCache:
+@@ -127,42 +228,50 @@ class ReplyCache:
              rows = []
              # Assistant replies can form chains, and ACK may name both the
              # uploaded note and the message it replies to (upstream SDK).
@@ -1002,7 +1015,7 @@ index 8c37524..94ea984 100644
          users = []
          replies = []
          reply_starts = {}
-@@ -171,7 +274,7 @@ class ReplyCache:
+@@ -171,7 +280,7 @@ class ReplyCache:
          ready = True
          for identifier, row in self.rows.items():
              text = row.get("reader_text", row["display_text"])
@@ -1013,10 +1026,10 @@ index 8c37524..94ea984 100644
                      users.append(text)
 diff --git a/android/app/src/main/python/reply_media.py b/android/app/src/main/python/reply_media.py
 new file mode 100644
-index 0000000..3d59beb
+index 0000000..6349ffc
 --- /dev/null
 +++ b/android/app/src/main/python/reply_media.py
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,95 @@
 +"""Find the picture, voice or audio file attached to a Muse reply.
 +
 +Muse does not document how it attaches files, so accept the usual shapes: a
@@ -1040,7 +1053,8 @@ index 0000000..3d59beb
 +             re.compile(r"(?:^|_)(?:audio|voice|music|sound)(?:_|$)"), re.compile(r"image|cover|thumb|avatar|icon", re.I))
 +IMAGE = Kind(("image/",), {"jpg", "jpeg", "png", "webp", "gif", "bmp"},
 +             re.compile(r"(?:^|_)(?:image|photo|picture|img)(?:_|$)"), re.compile(r"thumb|avatar|icon", re.I))
-+_LINK = re.compile(r"https?://[^\s<>\"')\]]+", re.I)
++# Chinese punctuation right after a link is not part of it.
++_LINK = re.compile(r"https?://[^\s<>\"')\]\u2018-\u201d\u2026\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+(?<![.,;:!?*])", re.I)
 +_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{64}")
 +
 +
@@ -1065,7 +1079,7 @@ index 0000000..3d59beb
 +
 +
 +def _string(kind, key, value, typed):
-+    if key.lower() in TEXT_KEYS and not (typed and (_BASE64.match(value) or _LINK.fullmatch(value.strip()))):
++    if key.lower() in TEXT_KEYS and not (typed and (value[:5].lower() == "data:" or _BASE64.match(value) or _LINK.fullmatch(value.strip()))):
 +        for link in _LINK.findall(value):
 +            if _extension(link) in kind.extensions:
 +                return link
@@ -1490,10 +1504,10 @@ index 9a0c093..baba296 100644
 +        self.assertIsNone(c.image_url(99))
 diff --git a/android/tests/test_reply_media.py b/android/tests/test_reply_media.py
 new file mode 100644
-index 0000000..413bd67
+index 0000000..d850754
 --- /dev/null
 +++ b/android/tests/test_reply_media.py
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,155 @@
 +import base64
 +import json
 +from pathlib import Path
@@ -1527,11 +1541,13 @@ index 0000000..413bd67
 +        for payload in (
 +                {"items": [{"mime_type": "audio/wav", "data_base64": B64}]},
 +                {"content": [{"type": "audio", "audio": {"format": "mp3", "data": B64}}]},
++                {"attachments": [{"type": "audio", "content": "data:audio/mpeg;base64," + B64}]},
 +                {"audio": "data:audio/mpeg;base64," + B64}):
 +            self.assertEqual(find_media(AUDIO, payload), FILE, payload)
 +
 +    def test_links_in_text(self):
-+        for text in ("听 [这首](https://x/a.mp3?t=1)。", '<audio src="https://x/a.mp3?t=1">', "https://x/a.mp3?t=1"):
++        for text in ("听 [这首](https://x/a.mp3?t=1)。", '<audio src="https://x/a.mp3?t=1">', "https://x/a.mp3?t=1",
++                     "听故事：https://x/a.mp3?t=1。", "（https://x/a.mp3?t=1），好听", "**https://x/a.mp3?t=1**", "Try https://x/a.mp3?t=1."):
 +            self.assertEqual(find_media(AUDIO, {"display_text": text}), "https://x/a.mp3?t=1")
 +
 +    def test_other_content_is_not_audio(self):
@@ -1591,6 +1607,22 @@ index 0000000..413bd67
 +                           event('message.assistant', message_id='b', display_text='只有文字'))
 +        self.assertEqual((cache.speech_text('note', 'a'), cache.speech_audio('note', 'a')), ('你好', FILE))
 +        self.assertIsNone(cache.speech_audio('note', 'b'))
++
++    def test_typed_content_parts(self):
++        cache = self.cache(event('message.assistant', message_id='a', content=[{"type": "text", "text": "听"}, {"type": "audio", "url": LINK}]),
++                           event('message.attachment', message_id='b', content=[{"type": "audio", "url": LINK}]))
++        self.assertEqual((cache.speech_text('note', 'a'), cache.speech_audio('note', 'a')), ('听', LINK))
++        self.assertEqual((cache.speech_text('note', 'b'), cache.speech_audio('note', 'b')), (AUDIO_FAILED, LINK))
++
++    def test_attachment_during_streaming(self):
++        for name in ('message.attachment', 'delta.attachment'):
++            cache = self.cache(event('delta.message_start', message_id='a'), event('delta.text_append', message_id='a', text='前半'),
++                               event(name, message_id='a', audio_url=LINK), event('delta.text_append', message_id='a', text='后半'))
++            self.assertIsNone(cache.speech_text('note', 'a'))
++            cache.feed(event('delta.message_done', message_id='a'))
++            self.assertEqual((cache.speech_text('note', 'a'), cache.speech_audio('note', 'a')), ('前半后半', LINK))
++        cache = self.cache(event('delta.message_start', message_id='a', audio_url=LINK), event('delta.message_done', message_id='a'))
++        self.assertEqual(cache.rows['a']['display_text'], AUDIO_ONLY)
 +
 +    def test_users_own_voice_is_not_played_back_and_old_files_are_dropped(self):
 +        cache = self.cache(event('message.user', message_id='u', audio_url=LINK), event('message.attachment', message_id='v', role='user', audio_url=LINK))
