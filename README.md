@@ -4,7 +4,21 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 基于 [FalkoWing/muse-passport](https://github.com/FalkoWing/muse-passport) `passport` 分支 `664f5c2`（1.0.5）构建，
 保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）**、**v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）** 以及 **伴侣 App 1.0.8（版本号显示修复）**、**v7 代码审查修复（桥接优先/等待超时/fetch_headers/任务栈/同图去重/朗读栈回退）**。
 
-## App 1.0.25（最新）：429 默认等 1 分钟
+## App 1.0.26（最新）：Muse 服务器上的语音和图片改走加密通道
+
+固件继续用 v8，直接覆盖安装 1.0.25 或更早版本。
+
+- 地址是 `https://*.metaaivm.com/media/...` 的语音和图片，改从 App 已经连上的 Muse 加密通道下载。实测的那个域名在公共 DNS 查不到，直接下载会失败。
+- 其他网站（包括 `muse.ai`）的下载方式不变。
+- 下载失败时写明 Muse 通道返回的状态，例如 403（不允许）或 404（找不到）。单个文件最大 16 MB。
+
+Muse 服务器是否允许 Passport 这样取文件还不知道，**尚未在真机上验证**。
+
+App 89 项测试中 88 项通过，剩下 1 项需要先编译 ESP-IDF，没有运行。测试用的是模拟的 Muse 服务器。安卓模拟器上能覆盖安装 1.0.25 并打开。
+
+`Muse-Passport-1.0.26-companion-debug.apk`（versionCode 32）：22,761,026 字节，SHA-256 `7370B4C66344DE779EFD4EF13D6C0B292E6A6A2ED923B34EB2480F4D65D80D1B`。源码：`patch/android-1.0.26.patch`（相对上游 `664f5c2` 的累计改动）。
+
+## App 1.0.25：429 默认等 1 分钟
 
 固件继续用 v8，直接覆盖安装 1.0.24 或更早版本。
 
