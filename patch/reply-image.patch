@@ -342,10 +342,10 @@ index 1883f4b..09808a9 100644
  bool muse_link_req_ready(void);
 diff --git a/esp32/components/muse/muse_passport_image.c b/esp32/components/muse/muse_passport_image.c
 new file mode 100644
-index 0000000..289e972
+index 0000000..a0a30ca
 --- /dev/null
 +++ b/esp32/components/muse/muse_passport_image.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,658 @@
 +/* SPDX-License-Identifier: Apache-2.0
 + *
 + * Reply images for the FoloToy AI Passport.
@@ -385,6 +385,7 @@ index 0000000..289e972
 +#include "muse_board.h"
 +#include "muse_ui.h"
 +#include "muse_wifi.h"
++#include "muse_link.h"
 +#include "muse_speech.h"
 +#include "muse_state.h"
 +
@@ -399,6 +400,8 @@ index 0000000..289e972
 +#define IMG_POOL        3100            /* work pool for the ROM JPEG decoder */
 +#define IMG_BAND_ROWS   16              /* one 16x16 MCU row of the strip */
 +#define IMG_DEADLINE_US (30LL * 1000000)
++#define IMG_BRIDGE_DEADLINE_US (45LL * 1000000)
++#define IMG_RING        4096            /* phone bridge -> decoder ring buffer */
 +
 +static SemaphoreHandle_t s_mutex;
 +static TaskHandle_t s_task;
@@ -500,13 +503,99 @@ index 0000000..289e972
 +    int64_t deadline;
 +    bool entered;           /* reply text hidden, panel free for the picture */
 +    bool cancelled;
++    bool bridge;            /* bytes come from the phone, not HTTP */
++    bool broken;            /* the phone stream failed mid-picture */
 +} draw_t;
++
++/* ---- Phone bridge picture stream ------------------------------------------ */
++
++/* The companion App downloads the reply picture (any format), re-encodes it
++ * as baseline JPEG and answers GET /passport/image?u=<encoded url> in chunks
++ * of at most 1800 bytes. The callback runs on the BLE worker and only copies
++ * into this ring; the image task drains it inside jpeg_in. */
++static portMUX_TYPE s_rx_lock = portMUX_INITIALIZER_UNLOCKED;
++static struct {
++    uint8_t ring[IMG_RING];
++    uint32_t nonce;
++    uint32_t prod;          /* bytes written by the phone callback */
++    uint32_t cons;          /* bytes consumed by the decoder */
++    int status;
++    bool active;
++    bool done;
++    bool error;
++    bool overflow;
++} s_rx;
++
++static void image_on_frame(void *ctx, int status, const uint8_t *data, size_t len, bool end)
++{
++    portENTER_CRITICAL(&s_rx_lock);
++    if ((uint32_t)(uintptr_t)ctx == s_rx.nonce && s_rx.active && !s_rx.done) {
++        if (status) s_rx.status = status;
++        if (len) {
++            uint32_t free_bytes = IMG_RING - (s_rx.prod - s_rx.cons);
++            if (len > free_bytes) {
++                s_rx.overflow = true;
++                s_rx.error = true;
++                s_rx.done = true;
++            } else {
++                uint32_t pos = s_rx.prod % IMG_RING;
++                size_t first = IMG_RING - pos;
++                if (first > len) first = len;
++                memcpy(s_rx.ring + pos, data, first);
++                if (len > first) memcpy(s_rx.ring, data + first, len - first);
++                s_rx.prod += (uint32_t)len;
++            }
++        }
++        if (status < 0) {
++            s_rx.error = true;
++            s_rx.done = true;
++        }
++        if (end) s_rx.done = true;
++    }
++    portEXIT_CRITICAL(&s_rx_lock);
++}
++
++/* Waits for buffered bytes; returns fewer than len at end of stream. */
++static UINT bridge_in(JDEC *jd, BYTE *buf, UINT len)
++{
++    draw_t *d = jd->device;
++    UINT got = 0;
++    uint8_t tmp[256];
++    while (got < len && !d->broken) {
++        if (esp_timer_get_time() > d->deadline || s_hide_gen != d->gen) break;
++        muse_state_poke();
++        UINT chunk = len - got;
++        if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
++        portENTER_CRITICAL(&s_rx_lock);
++        uint32_t avail = s_rx.prod - s_rx.cons;
++        if (avail > chunk) avail = chunk;
++        for (uint32_t i = 0; i < avail; i++) tmp[i] = s_rx.ring[(s_rx.cons + i) % IMG_RING];
++        s_rx.cons += avail;
++        bool error = s_rx.error || s_rx.overflow;
++        bool done = s_rx.done;
++        portEXIT_CRITICAL(&s_rx_lock);
++        if (error) {
++            d->broken = true;
++            break;
++        }
++        if (!avail) {
++            if (done) break;
++            vTaskDelay(pdMS_TO_TICKS(10));
++            continue;
++        }
++        if (buf) memcpy(buf + got, tmp, avail);
++        got += avail;
++    }
++    return got;
++}
 +
 +static UINT jpeg_in(JDEC *jd, BYTE *buf, UINT len)
 +{
 +    draw_t *d = jd->device;
 +    if (esp_timer_get_time() > d->deadline || s_hide_gen != d->gen) return 0;
 +    muse_state_poke();
++    if (d->broken) return 0;
++    if (d->bridge) return bridge_in(jd, buf, len);
 +    UINT got = 0;
 +    if (buf) {
 +        while (got < len) {
@@ -600,55 +689,131 @@ index 0000000..289e972
 +    d->entered = false;
 +}
 +
-+/* Downloads and draws one picture. On success the UI stays in image mode. */
-+static bool show_url(const char *url, uint32_t gen)
++/* Percent-encode the picture URL for /passport/image?u=... */
++static void encode_url(const char *url, char *out, size_t cap)
 +{
-+    bool wifi_was_connected = muse_wifi_connected();
-+    if (!wifi_was_connected && !muse_wifi_join_saved()) {
-+        ESP_LOGW(TAG, "reply image not fetched: no Wi-Fi connection");
-+        return false;
++    static const char hex[] = "0123456789ABCDEF";
++    char *p = out;
++    for (const unsigned char *u = (const unsigned char *)url; *u; u++) {
++        if ((size_t)(p - out) + 4 > cap) break;
++        if ((*u >= 'a' && *u <= 'z') || (*u >= 'A' && *u <= 'Z') || (*u >= '0' && *u <= '9')
++            || *u == '-' || *u == '_' || *u == '.' || *u == '~') {
++            *p++ = (char)*u;
++        } else {
++            *p++ = '%';
++            *p++ = hex[*u >> 4];
++            *p++ = hex[*u & 15];
++        }
 +    }
-+    ESP_LOGI(TAG, "reply image fetch (heap %u, largest %u)",
++    *p = '\0';
++}
++
++/* Downloads and draws one picture, over Wi-Fi (bridge=false) or through the
++ * companion phone (bridge=true). On success the UI stays in image mode. */
++static bool show_image(const char *url, uint32_t gen, bool bridge)
++{
++    bool wifi_was_connected = false;
++    if (!bridge) {
++        wifi_was_connected = muse_wifi_connected();
++        if (!wifi_was_connected && !muse_wifi_join_saved()) {
++            ESP_LOGW(TAG, "reply image not fetched: no Wi-Fi connection");
++            return false;
++        }
++    }
++    ESP_LOGI(TAG, "reply image fetch via %s (heap %u, largest %u)", bridge ? "phone" : "Wi-Fi",
 +             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
 +             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 +
 +    draw_t *d = calloc(1, sizeof(*d));
 +    if (!d) {
-+        if (!wifi_was_connected) muse_wifi_drop();
++        if (!wifi_was_connected && !bridge) muse_wifi_drop();
 +        return false;
 +    }
 +    d->cur_band = -1;
++    d->bridge = bridge;
 +    d->gen = gen;
-+    d->deadline = esp_timer_get_time() + IMG_DEADLINE_US;
++    d->deadline = esp_timer_get_time() + (bridge ? IMG_BRIDGE_DEADLINE_US : IMG_DEADLINE_US);
 +
-+    const esp_http_client_config_t cfg = {
-+        .url = url,
-+        .crt_bundle_attach = esp_crt_bundle_attach,
-+        .timeout_ms = 15000,
-+        .buffer_size = 1024,
-+        .buffer_size_tx = 512,
-+        .max_redirection_count = 4,
-+    };
-+    d->http = esp_http_client_init(&cfg);
++    int64_t stream = 0;
 +    bool ok = false;
 +    void *pool = NULL;
 +    JDEC jd;
 +    JRESULT rc = JDR_INP;
 +    int status = 0;
-+    if (!d->http) {
-+        ESP_LOGW(TAG, "http client alloc failed");
-+        goto out;
-+    }
-+    esp_err_t err = esp_http_client_open(d->http, 0);
-+    if (err != ESP_OK) {
-+        ESP_LOGW(TAG, "connect failed: %s", esp_err_to_name(err));
-+        goto out;
-+    }
-+    esp_http_client_fetch_headers(d->http);
-+    status = esp_http_client_get_status_code(d->http);
-+    if (status != 200) {
-+        ESP_LOGW(TAG, "image server answered HTTP %d", status);
-+        goto out;
++    if (bridge) {
++        char path[20 + IMG_URL_MAX * 3];
++        strcpy(path, "/passport/image?u=");
++        encode_url(url, path + strlen(path), sizeof(path) - strlen(path));
++        portENTER_CRITICAL(&s_rx_lock);
++        uint32_t nonce = ++s_rx.nonce;
++        s_rx.prod = s_rx.cons = 0;
++        s_rx.status = 0;
++        s_rx.done = s_rx.error = s_rx.overflow = false;
++        s_rx.active = true;
++        portEXIT_CRITICAL(&s_rx_lock);
++        stream = muse_link_req_open("GET", path, NULL, true, image_on_frame, (void *)(uintptr_t)nonce);
++        if (!stream) {
++            portENTER_CRITICAL(&s_rx_lock);
++            s_rx.active = false;
++            portEXIT_CRITICAL(&s_rx_lock);
++            ESP_LOGW(TAG, "phone bridge refused the image request");
++            goto out;
++        }
++        /* Wait for the response head before starting the JPEG decoder. */
++        for (;;) {
++            if (s_hide_gen != gen || esp_timer_get_time() > d->deadline) {
++                status = -1;
++                break;
++            }
++            muse_state_poke();
++            portENTER_CRITICAL(&s_rx_lock);
++            int st = s_rx.status;
++            bool done = s_rx.done, err = s_rx.error || s_rx.overflow;
++            portEXIT_CRITICAL(&s_rx_lock);
++            if (st < 0 || err) {
++                status = -1;
++                break;
++            }
++            if (st > 0) {
++                status = st;
++                break;
++            }
++            if (done) {
++                status = -1;
++                break;
++            }
++            vTaskDelay(pdMS_TO_TICKS(10));
++        }
++        if (status != 200) {
++            ESP_LOGW(TAG, "phone bridge image answered %d", status);
++            goto out;
++        }
++        ESP_LOGI(TAG, "phone bridge stream opened");
++    } else {
++        const esp_http_client_config_t cfg = {
++            .url = url,
++            .crt_bundle_attach = esp_crt_bundle_attach,
++            .timeout_ms = 15000,
++            .buffer_size = 1024,
++            .buffer_size_tx = 512,
++            .max_redirection_count = 4,
++        };
++        d->http = esp_http_client_init(&cfg);
++        if (!d->http) {
++            ESP_LOGW(TAG, "http client alloc failed");
++            goto out;
++        }
++        esp_err_t err = esp_http_client_open(d->http, 0);
++        if (err != ESP_OK) {
++            ESP_LOGW(TAG, "connect failed: %s", esp_err_to_name(err));
++            goto out;
++        }
++        esp_http_client_fetch_headers(d->http);
++        status = esp_http_client_get_status_code(d->http);
++        if (status != 200) {
++            ESP_LOGW(TAG, "image server answered HTTP %d", status);
++            goto out;
++        }
 +    }
 +    /* Allocated before jd_prepare: the decoder also borrows it to skip
 +     * metadata segments it does not need. */
@@ -664,7 +829,7 @@ index 0000000..289e972
 +    }
 +    rc = jd_prepare(&jd, jpeg_in, pool, IMG_POOL, d);
 +    if (rc != JDR_OK) {
-+        ESP_LOGW(TAG, "not a readable JPEG (rc %d)", (int)rc);
++        ESP_LOGW(TAG, "not a readable JPEG (rc %d, bridge error %d)", (int)rc, (int)d->broken);
 +        goto out;
 +    }
 +    int scale = 0;
@@ -689,8 +854,9 @@ index 0000000..289e972
 +    ESP_LOGI(TAG, "drawing %dx%d JPEG (%dx%d shown, 1/%d) at y=%d", (unsigned)jd.width,
 +             (unsigned)jd.height, w, h, 1 << scale, d->y0);
 +    rc = jd_decomp(&jd, jpeg_out, (BYTE)scale);
-+    if (rc != JDR_OK || (uint32_t)s_hide_gen != gen || d->cancelled) {
-+        ESP_LOGW(TAG, "JPEG draw %s (rc %d)", d->cancelled ? "cancelled" : "incomplete", (int)rc);
++    if (rc != JDR_OK || (uint32_t)s_hide_gen != gen || d->cancelled || d->broken) {
++        ESP_LOGW(TAG, "JPEG draw %s (rc %d)", d->broken ? "bridge stream failed"
++                 : d->cancelled ? "cancelled" : "incomplete", (int)rc);
 +        goto out;
 +    }
 +    ok = true;
@@ -699,11 +865,30 @@ index 0000000..289e972
 +    free(d->band);
 +    free(pool);
 +    if (d->http) esp_http_client_cleanup(d->http);
++    if (bridge && stream) {
++        portENTER_CRITICAL(&s_rx_lock);
++        s_rx.active = false;
++        portEXIT_CRITICAL(&s_rx_lock);
++        muse_link_req_cancel(stream);
++    }
 +    free(d);
-+    if (!wifi_was_connected) muse_wifi_drop();
++    if (!wifi_was_connected && !bridge) muse_wifi_drop();
 +    ESP_LOGI(TAG, "reply image %s (heap %u)", ok ? "shown" : "not shown",
 +             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 +    return ok;
++}
++
++/* Prefer the phone bridge when Wi-Fi is not up: the App can fetch any picture
++ * format and the Passport never has to join a network. */
++static bool show_url(const char *url, uint32_t gen)
++{
++    bool wifi_saved = muse_wifi_join_saved();
++    if (!muse_wifi_connected() && muse_link_req_ready()) {
++        if (show_image(url, gen, true)) return true;
++        ESP_LOGW(TAG, "phone bridge image failed%s", wifi_saved ? "; trying Wi-Fi" : "");
++        if (!wifi_saved) return false;
++    }
++    return show_image(url, gen, false);
 +}
 +
 +/* ---- Task ------------------------------------------------------------------ */
@@ -890,22 +1075,101 @@ index 0f8f2a4..5522a3d 100644
      s_reader.following = false;
      s_reader.revision++;
 diff --git a/esp32/components/muse/muse_speech.c b/esp32/components/muse/muse_speech.c
-index 230e97f..56d8577 100644
+index 230e97f..094dfd2 100644
 --- a/esp32/components/muse/muse_speech.c
 +++ b/esp32/components/muse/muse_speech.c
-@@ -134,7 +134,11 @@ void muse_speech_receive(const uint8_t *data,size_t len) {
+@@ -22,6 +22,7 @@ static muse_speech_buffer_t buffer;
+ static atomic_bool busy, stopped, started;
+ static uint32_t next_session;
+ static uint32_t reader_generation;
++static void *s_decoder;  /* allocated before the play task exists; play() owns it */
+ static void put32(uint8_t *p, uint32_t n) { for (int i=0;i<4;i++) p[i]=n>>(8*i); }
+ /* state: 0 ready, 1 playing, 2 drained, 3 cancelled, 4 failed before
+  * playback (may restart), 5 failed after playback (must not switch voice). */
+@@ -31,7 +32,8 @@ static bool feedback(uint32_t id, uint32_t limit, unsigned state) {
+ }
+ static void play(void *arg) {
+     uint32_t id=(uint32_t)(uintptr_t)arg;
+-    void *decoder=passport_opus_decoder_create();
++    void *decoder=s_decoder;
++    s_decoder=NULL;
+     int16_t pcm[960];
+     uint8_t packet[120];
+     int64_t progress=esp_timer_get_time();
+@@ -111,8 +113,9 @@ static void play(void *arg) {
+     unsigned state=stopped || !muse_link_req_ready() || !muse_settings_speaker_on()?3:failed?5:2;
+     feedback(id,0,state);
+     passport_opus_decoder_destroy(decoder);
+-    ESP_LOGI("reply_speech","frames=%u decode_peak_us=%lld stack_free=%u heap_largest=%u state=%u",
++    ESP_LOGI("reply_speech","frames=%u decode_peak_us=%lld stack_free=%u heap_free=%u heap_largest=%u state=%u",
+         played_frames,(long long)decode_peak,(unsigned)uxTaskGetStackHighWaterMark(NULL),
++        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),state);
+     xSemaphoreTake(lock,portMAX_DELAY); buffer.session=0; xSemaphoreGive(lock);
+     muse_state_set_level(0);
+@@ -134,8 +137,12 @@ void muse_speech_receive(const uint8_t *data,size_t len) {
  }
  bool muse_speech_request(const char *note,const char *message) {
      if (busy) return false;
 -    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) return true;
+-    if (!lock || next_session==UINT32_MAX) return true;
 +    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) {
 +        ESP_LOGI("reply_speech", "not requested: stopped=%d speaker_on=%d link_ready=%d",
 +                 (int)stopped, (int)muse_settings_speaker_on(), (int)muse_link_speech_ready());
 +        return true;
 +    }
-     if (!lock || next_session==UINT32_MAX) return true;
++    if (!lock || next_session==UINT32_MAX || s_decoder) return true;
      uint32_t id=++next_session;
      cJSON *request=cJSON_CreateObject();
+     if (!request) return true;
+@@ -145,16 +152,43 @@ bool muse_speech_request(const char *note,const char *message) {
+     if (muse_link_speech_follow_ready()) cJSON_AddStringToObject(request,"speech_follow","source-v1");
+     char *body=cJSON_PrintUnformatted(request); cJSON_Delete(request);
+     if (!body) return true;
++    /* The Opus decoder is 18,340 bytes.  It used to be created inside the play
++     * task after a 24 KB task stack had taken the largest free block, so the
++     * allocation failed and every reply ended as frames=0 state=5 in ~2 ms.
++     * Allocate it first and give the task a 16 KB stack instead. */
++    void *decoder=passport_opus_decoder_create();
++    if (!decoder) {
++        ESP_LOGW("reply_speech","decoder alloc failed: free=%u largest=%u",
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
++        free(body);
++        muse_state_set_caption("朗读失败，请阅读文字");
++        return true;
++    }
++    s_decoder=decoder;
+     xSemaphoreTake(lock,portMAX_DELAY); muse_speech_buffer_begin(&buffer,id); xSemaphoreGive(lock);
+     reader_generation=muse_passport_reader_speech_begin(note,message);
+     atomic_store(&started,false); atomic_store(&busy,true);
+-    /* A decoder's scratch stack and state exist only during a reply. */
+-    bool task_created=xTaskCreate(play,"reply_speech",24576,(void *)(uintptr_t)id,5,NULL)==pdPASS;
+-    bool ok=task_created && muse_link_speech_send(13,body,strlen(body));
++    bool task_created=xTaskCreate(play,"reply_speech",16384,(void *)(uintptr_t)id,5,NULL)==pdPASS;
++    if (!task_created) {
++        s_decoder=NULL;
++        passport_opus_decoder_destroy(decoder);
++        atomic_store(&stopped,true);
++        atomic_store(&busy,false);
++        ESP_LOGW("reply_speech","task alloc failed: free=%u largest=%u",
++                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
++        muse_state_set_caption("朗读失败，请阅读文字");
++        free(body);
++        return true;
++    }
++    ESP_LOGI("reply_speech","start session=%lu free=%u largest=%u",(unsigned long)id,
++             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
++             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
++    bool ok=muse_link_speech_send(13,body,strlen(body));
+     free(body);
+     if (!ok) {
+         atomic_store(&stopped,true);
+-        if (!task_created) atomic_store(&busy,false);
+         muse_state_set_caption("朗读失败，请阅读文字");
+     }
+     return true;
 diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
 index 8a0a7c2..ac0533e 100644
 --- a/esp32/components/muse/muse_ui.h
