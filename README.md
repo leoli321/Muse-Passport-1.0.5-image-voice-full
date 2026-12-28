@@ -4,7 +4,21 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 基于 [FalkoWing/muse-passport](https://github.com/FalkoWing/muse-passport) `passport` 分支 `664f5c2`（1.0.5）构建，
 保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）**、**v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）** 以及 **伴侣 App 1.0.8（版本号显示修复）**、**v7 代码审查修复（桥接优先/等待超时/fetch_headers/任务栈/同图去重/朗读栈回退）**。
 
-## v8 固件 + App 1.0.9（最新，需一起升级）
+## App 1.0.11（最新）：播放 Muse 的语音和音乐
+
+固件继续用 v8，**不用重刷**，App 可直接覆盖安装 v8 Release 里的 1.0.9 和 1.0.10-diag2。
+
+- Muse 的回复带音频时播放原声，不再朗读文字；还没开播就失败时，改为朗读文字。只有文字的回复照常朗读。
+- 支持消息里的音频直链、附件链接和内嵌音频：MP3、M4A、AAC、WAV、OGG、Opus、FLAC、WebM，最大 50 MB。先下载完再播放，短按 OK 停止。
+- 网易云、QQ 音乐等分享页面不是音频文件，不能播放。音质为 16 kHz 单声道。
+- 图片除了文字里的链接，也支持附件链接和内嵌图片。同一条回复既有音频又有图片时，播完再显示图片。
+- 图片或语音没有出来时，用 App 首页的“图片和语音诊断”：清空记录 → 让 Muse 重发 → 复制结果。结果只含字段名、类型、长度和失败原因，不含聊天内容、完整链接和密钥。
+
+验证范围：App 64 项测试通过；Android 14 模拟器上解码了上述各种格式和一首 6 分钟的 MP3。**Muse 实际发送音频的格式未公开，尚未在真机上验证。**
+
+`Muse-Passport-1.0.11-companion-debug.apk`（versionCode 16）：22,820,046 字节，SHA-256 `E384039F8F43B7DF36B7054BA3F59A8894A8FB24E5A89CC62AC30E8D426AF054`。源码：`patch/android-1.0.11.patch`（相对上游 `664f5c2` 的累计改动）。
+
+## v8 固件 + App 1.0.9（需一起升级）
 
 | 问题 | 原因 | 处理 |
 | --- | --- | --- |
@@ -39,17 +53,6 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 | `Muse-Passport-1.0.9-companion-debug.apk`（versionCode 13） | 22,808,183 | `C458984A9C19E82D76A26FD4A491A097DCE516C2FAB7407B8290591F647C9CD7` |
 
 源码：`patch/reply-image-v8.patch`（固件）和 `patch/android-1.0.9.patch`（App），都是相对上游 `664f5c2` 的累计改动。
-
-## App 1.0.10-diag2（音频诊断版，临时使用）
-
-用来确认 Muse 以什么格式发送语音和音频，**还不能播放这些音频**，其余功能与 1.0.9 相同，固件继续用 v8。可直接覆盖安装 1.0.9。
-
-1. 连接 Passport，在 App 首页“音频诊断”点“清空记录”。
-2. 让 Muse 发一条语音或音频，再点“复制结果”。
-
-结果只含字段名、类型和长度，不含聊天内容、完整链接和密钥；记录只存在内存里，不会自动上传。
-
-`Muse-Passport-1.0.10-diag2-debug.apk`（versionCode 15）：22,728,242 字节，SHA-256 `901EC182F8827EB4FA8F8DF8BFF842DE06084BCEE8C7D2EAFA174C96D33AA49F`。源码：`patch/android-1.0.10-diag.patch`（相对上游 `664f5c2` 的累计改动）。
 
 ## v6 + App 1.0.7 解决的两个问题
 
