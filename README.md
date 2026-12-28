@@ -2,7 +2,7 @@
 
 FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）固件：
 基于 [FalkoWing/muse-passport](https://github.com/FalkoWing/muse-passport) `passport` 分支 `664f5c2`（1.0.5）构建，
-保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）**、**v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）** 以及 **伴侣 App 1.0.8（版本号显示修复）**。
+保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）**、**v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）** 以及 **伴侣 App 1.0.8（版本号显示修复）**、**v7 代码审查修复（桥接优先/等待超时/fetch_headers/任务栈/同图去重/朗读栈回退）**。
 
 ## 本次（v6 + App 1.0.7）解决的两个问题
 
@@ -32,10 +32,27 @@ v6 `muse_speech.c` 修复：
    - 按 `inSampleSize` 采样后缩放至 ≤ **240×161**（设备回复图片区），`JPEG quality 78`；
    - 以 RESPONSE 帧经 BLE 流式返回；失败/404 返回 `404` 帧，设备回退文字。
 
+## v7 修复（对应《对比优化检查报告》）
+
+| 报告项 | 处理 | 说明 |
+| --- | --- | --- |
+| 1.1 `muse_link.h` 死声明 | 已修复 | 删除 `muse_link_wifi_join_saved/drop` 两行错误声明，统一用 `muse_wifi_*`（`muse_wifi.h`） |
+| 1.2 等语音结束无超时 | 已修复 | `image_task` 等待 `muse_speech_busy()` 最长 90 秒（`IMG_SPEECH_WAIT_US`），超时打告警并继续取图，不再永久阻塞 |
+| 1.3 桥接优先级/重复 join | 已修复 | `show_url()` 改为手机桥接优先（`muse_link_req_ready()` 时先 `show_image(..., true)`），失败再回退保存的 Wi-Fi；去掉提前 `muse_wifi_join_saved()`，由 `show_image(false)` 自己 join 并在结束后 drop，同时修掉 `s_image_wifi` 不释放导致 Wi-Fi 一直保持的隐患 |
+| 2.1 `fetch_headers` 返回值未检查 | 已修复 | 按 IDF 实际签名检查 `int64_t hdr = esp_http_client_fetch_headers()`：`<0` 记录 `fetch headers failed` 后退出（0=chunked 正常，不是 `esp_err_t`） |
+| 2.2 image 任务栈余量 | 已修复 | `IMG_STACK` 8192 → 10240 |
+| 2.3 同图二次回复不显示 | 已修复 | `restore_ui()` 回到文字界面时在锁内清空 `s_last`，同一 URL 后续可再次显示 |
+| 3.1 裸链接扫描可读性 | 未改 | 现有 `find_ci("http")` + `is_http_url()` 逻辑正确，属可读性优化，保持不动降低风险 |
+| 3.2 `hold_wifi` 期间断链不重连 | 未改 | keeper 与 image_task 并发 `wifi_mgr_connect` 有冲突风险，继续交给 `wifi_mgr` 的重连；如需再加需单独串行化 |
+
+附带朗读加固：`muse_speech_request()` 先分配 Opus 解码器后，若 16 KB 任务栈分配失败会自动按 12 KB → 10 KB 重试（避免大回复/高碎片时 `task alloc failed` 直接朗读失败），日志 `reply_speech: start session=… stack=…` 打印实际栈大小。
+
 ## 文件
 
 | 文件 | 说明 |
 | --- | --- |
+| `Muse-Passport-1.0.5-image-voice-full-v7.bin` | **v7** 8 MB 完整合并镜像（从 `0x0` 刷入；含语音/图片修复 + 代码审查 6 项修复 + 朗读栈回退）；旧版 v6 仍保留 |
+| `patch/reply-image-v7.patch` | 固件相对上游 `664f5c2` 的累计改动（v3–v7，16 个文件，60,883 字节） |
 | `Muse-Passport-1.0.5-image-voice-full-v6.bin` | **v6** 8 MB 完整合并镜像（从地址 `0x0` 刷入）；旧版 v5 仍保留为 `Muse-Passport-1.0.5-image-voice-full.bin` |
 | `Muse-Passport-1.0.8-companion-debug.apk` | **最新** 配套伴侣 App **1.0.8**（Android 8.0+，debug 签名，versionCode 12；“社区项目”底部版本号改为动态读取当前 App 版本，不再写死 1.0.2；User-Agent 1.0.8；含 `mirror=1`、caption 图片链接保留、手机端下载转 JPEG 与全部朗读代码）；旧版 1.0.7 / 1.0.6 仍保留 |
 | `Muse-Passport-1.0.7-companion-debug.apk` | 上一版 App 1.0.7（versionCode 11） |
@@ -46,9 +63,17 @@ v6 `muse_speech.c` 修复：
 - **V6 bin**：4,001,792 字节，SHA-256 `52BEE8A27418AA21FCBF8093EE0BD34DA6BA579C4A0F68F7382EECB70CA29D37`
   （合并 = `bootloader.bin`@0x0 + `partition-table.bin`@0x10000 + `ota_data_initial.bin`@0x1d000 + `muse-gadget.bin`@0x20000；app 3,870,720 字节，ESP-IDF 6.0.1，`IDF_TARGET=esp32c3`，`PROJECT_VER=1.0.5`）。
 - **App 1.0.7 APK**：22,711,898 字节，SHA-256 `AE63A0772581FAC498F0613EC0F80E41F4CCA6E225A1C9350B8EAC705F21BBCC`（versionCode 11，debug 签名）。
+- **V7 bin**：4,001,792 字节，SHA-256 `A870D876225E5AB11F3CE558290BDE1F9728EDFC55536044D5862DD90256A606`
+  （app `muse-gadget.bin` 3,870,720 字节，SHA-256 `DD73A94F28EAB62AC5E2DB1B32EC8CCEE58CEE54599FD5EE6162F6F78146CBA4`）。
 - **App 1.0.8 APK**：22,711,898 字节，SHA-256 `E42B461591A8E4B37C3E1B45B6287F3379D02FDE2DB0B0CD9E96DBEDA06C5597`（versionCode 12，debug 签名；设置页“社区项目 · 1.0.8”由 PackageManager 动态读取 versionName）。
 
 ## 修订记录
+
+- 2026-12-28 **v7 固件**（对应《对比优化检查报告》，已刷入实机，`setup=done ble=companion`，ready free heap 41,332 B）：
+  - 修掉报告 3 项必须 + 3 项建议：`muse_link.h` 死声明、`image_task` 等语音最长 90 秒、`show_url` 手机桥接优先并消除重复 join/`s_image_wifi` 泄漏、`fetch_headers` 返回值检查、`IMG_STACK` 10240、`restore_ui()` 清 `s_last`。
+  - 可选 3.1/3.2 未改（理由见上表）。
+  - 朗读：`muse_speech_request()` 任务栈 16 KB 失败自动回退 12 KB → 10 KB。
+  - 本轮未改动 App 代码（仍为 1.0.8，此前 44 项 Python 单测通过、跳过 2）。
 
 - 2026-12-28 **App 1.0.8**：
   - `MainActivity.java`：“社区项目 · 1.0.2”改为动态读取 `PackageManager.getPackageInfo().versionName`，显示当前版本（1.0.8）。
@@ -65,8 +90,10 @@ v6 `muse_speech.c` 修复：
 ## 刷机
 
 ```sh
-esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v6.bin
+esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v7.bin
 ```
+
+- 只刷 app 分区保留配对/Wi-Fi（v7 实机即用此方式覆盖 v6）：`esptool --chip esp32c3 write_flash 0x20000 muse-gadget.bin`（v7 app 在 `esp32/build-muse-folotoy-passport-release/muse-gadget.bin`）。
 
 - 本次若板子已在跑 v5，可只刷 app 分区保留配对/Wi-Fi：`esptool --chip esp32c3 write_flash 0x20000 muse-gadget.bin`（从固件 build 目录取）。
 - 刷完整合并镜像会清空设备配置（Wi-Fi、蓝牙配对、设置），刷完需要在官方 Muse App 里重新添加设备。
@@ -87,7 +114,7 @@ esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v6.b
 ```sh
 git clone --branch passport https://github.com/FalkoWing/muse-passport.git
 cd muse-passport
-git apply patch/reply-image.patch
+git apply patch/reply-image-v7.patch
 ```
 
 ## 已知说明
