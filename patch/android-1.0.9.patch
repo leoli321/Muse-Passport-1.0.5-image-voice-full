@@ -187,26 +187,33 @@ index 0000000..272c253
 +}
 \ No newline at end of file
 diff --git a/android/app/src/main/java/ai/muse/passport/SpeechEngine.java b/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
-index d7f6a01..ea83e11 100644
+index d7f6a01..a411577 100644
 --- a/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
 +++ b/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
-@@ -165,8 +165,12 @@ final class SpeechEngine {
-         }finally{if(current==run)current=null;}
+@@ -83,12 +83,19 @@ final class SpeechEngine {
+         }
+         if(voices==null){systemVoice=SystemVoice.UNAVAILABLE;throw new IOException("System voice connection unavailable");}
+         Voice voice=voices.stream().filter(v->"zh".equals(v.getLocale().getLanguage())
+-                && Arrays.asList("CN","TW","SG","").contains(v.getLocale().getCountry()) && !v.isNetworkConnectionRequired()
+-                && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
++                && Arrays.asList("CN","TW","SG","").contains(v.getLocale().getCountry()) && offline(v))
+                 .sorted(Comparator.comparing(v->!"CN".equals(v.getLocale().getCountry()))).findFirst().orElse(null);
++        // Some engines label their Chinese voice differently (cmn, zho). Let the
++        // engine choose, but never a network voice: that would upload the reply.
++        if(voice==null && tts.setLanguage(Locale.SIMPLIFIED_CHINESE)>=TextToSpeech.LANG_AVAILABLE){
++            Voice chosen=tts.getVoice();if(chosen!=null && offline(chosen))voice=chosen;
++        }
+         systemVoice=voice==null?SystemVoice.MISSING:SystemVoice.READY;
+         return voice;
      }
-     private short[] systemPCM(String text) throws Exception {
--        Voice voice=localVoice();
--        if(voice==null || tts.setVoice(voice)!=TextToSpeech.SUCCESS)throw new IOException("Install Chinese offline voice");
-+        Voice voice=null;
-+        try{voice=localVoice();}catch(IOException ignored){/* No voice list; the language may still work. */}
-+        // Many phone engines speak Chinese but list no offline Chinese voice.
-+        // Asking for the language lets the engine pick whatever voice it has.
-+        if((voice==null || tts.setVoice(voice)!=TextToSpeech.SUCCESS) && tts.setLanguage(Locale.SIMPLIFIED_CHINESE)<TextToSpeech.LANG_AVAILABLE)
-+            throw new IOException("Install Chinese voice");
-         Capture c=new Capture();capture=c;File file=File.createTempFile("speech-",".wav",context.getCacheDir());
-         try {
-             if(tts.synthesizeToFile(text,new Bundle(),file,c.id)!=TextToSpeech.SUCCESS)throw new IOException("System voice synthesis");
++    private static boolean offline(Voice v) {
++        return !v.isNetworkConnectionRequired() && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
++    }
+     void request(long id,String text,long limit,Sender sender) {request(id,text,limit,sender,false);}
+     void request(long id,String text,long limit,Sender sender,boolean follow) {
+         stop();Run run=new Run(id,limit,sender);run.follow=follow;current=run;
 diff --git a/android/app/src/main/python/passport_bridge.py b/android/app/src/main/python/passport_bridge.py
-index e3dab48..c6cd481 100644
+index e3dab48..7123dcd 100644
 --- a/android/app/src/main/python/passport_bridge.py
 +++ b/android/app/src/main/python/passport_bridge.py
 @@ -8,6 +8,7 @@ import json
@@ -221,11 +228,11 @@ index e3dab48..c6cd481 100644
              print("PassportBridge reply event=%s chars=%d parent_known=%s ack_ids=%d" %
                    (event, chars, parent_known, aliases)))
          self.note_request = None
-+        self.image = None  # (url, download task) of the latest reply picture
++        self.image = None  # (key, download task) of the latest reply picture
          self.audio = {}
  
      def _handle(self, message):
-@@ -180,22 +182,62 @@ class PhoneSession(LinkSession):
+@@ -180,22 +182,64 @@ class PhoneSession(LinkSession):
              for packet in frames.frames:
                  await self._ws.send(packet)
  
@@ -242,9 +249,11 @@ index e3dab48..c6cd481 100644
 +        jpeg = None
 +        try:
 +            url = query.get("u") or self.cache.image_url(int(query["id"]))
++            # Per reply, not per URL: a URL can serve a different picture later.
++            key = ("request", identifier) if "u" in query else ("row", query["id"], url)
 +            if url:
-+                if self.image is None or self.image[0] != url:
-+                    self.image = url, asyncio.create_task(asyncio.to_thread(self.bridge.callbacks.replyImage, url))
++                if self.image is None or self.image[0] != key:
++                    self.image = key, asyncio.create_task(asyncio.to_thread(self.bridge.callbacks.replyImage, url))
 +                download = self.image
 +                # Shielded: every chunk of the picture shares this download.
 +                jpeg = await asyncio.shield(download[1])
@@ -297,7 +306,7 @@ index e3dab48..c6cd481 100644
                  return
              self.cache.begin()
              self.note_request = identifier
-@@ -297,7 +339,7 @@ class Bridge:
+@@ -297,7 +341,7 @@ class Bridge:
      async def _http(self, method, path, auth, body=None):
          root = (self.credentials.get("api_url_v2") or "https://api.muse.ai").rstrip("/")
          result = json.loads(await asyncio.to_thread(self.network.http, method, root + path,
@@ -307,7 +316,7 @@ index e3dab48..c6cd481 100644
          try:
              payload = json.loads(result["body"])
 diff --git a/android/app/src/main/python/reply_cache.py b/android/app/src/main/python/reply_cache.py
-index 8c37524..afc50e1 100644
+index 8c37524..c05b353 100644
 --- a/android/app/src/main/python/reply_cache.py
 +++ b/android/app/src/main/python/reply_cache.py
 @@ -1,10 +1,54 @@
@@ -327,7 +336,7 @@ index 8c37524..afc50e1 100644
 +    """First picture URL in a reply: ![alt](url), <img src=...> or a bare link."""
 +    for match in re.finditer(r'!\[[^\]]*\]\(\s*<?(https?://[^\s)>\'"]+)', text):
 +        return match.group(1)
-+    match = re.search(r'<img\b[^>]*\bsrc=[\'"]?(https?://[^\s\'"<>]+)', text, re.I)
++    match = re.search(r'<img\b[^>]*?\ssrc=[\'"]?(https?://[^\s\'"<>]+)', text, re.I)
 +    if match:
 +        return match.group(1)
 +    for match in re.finditer(r'https?://[^\s)>\'"]+', text):
@@ -479,10 +488,10 @@ index 8c37524..afc50e1 100644
                  if text and text != "[Voice note]":
                      users.append(text)
 diff --git a/android/tests/test_backend.py b/android/tests/test_backend.py
-index 1561733..2177b23 100644
+index 1561733..5834c3e 100644
 --- a/android/tests/test_backend.py
 +++ b/android/tests/test_backend.py
-@@ -216,6 +216,54 @@ class BackendTest(unittest.TestCase):
+@@ -216,6 +216,73 @@ class BackendTest(unittest.TestCase):
          self.assertTrue(net.refreshed)
          self.assertEqual(bridge.credentials['refresh_token'], 'new-refresh')
  
@@ -520,6 +529,25 @@ index 1561733..2177b23 100644
 +        self.assertEqual(downloads, [url])
 +        get(7, '/passport/image?id=99&off=0&n=1536')
 +        self.assertEqual(cb.wait(RESPONSE, 7), struct.pack('<hB', 404, 1))
++
++    def test_new_reply_downloads_a_reused_url_again(self):
++        bridge, cb, net = self.start()
++        pictures = [b'first', b'second']
++        cb.replyImage = lambda url: pictures.pop(0)
++        for message in ('one', 'two'):
++            event = {"type": "event", "event": "message.assistant", "payload": {"message_id": message,
++                     "display_text": "![x](https://cdn.example/latest.jpg)"}}
++            bridge.loop.call_soon_threadsafe(bridge.session.cache.feed, json.dumps(event).encode() + b'\n')
++        def get(identifier, path):
++            bridge.feed(OPEN, identifier, json.dumps({"verb": "GET", "path": path, "end": True}).encode())
++            return cb.wait(RESPONSE, identifier)[3:]
++        seqs, after = [], 0
++        for identifier in (2, 3):
++            row = json.loads(get(identifier, '/chat/history?limit=1&after_seq=%d&caption=1&mirror=1' % after))
++            after = row['result']['chat_events'][0]['seq']
++            seqs.append(after)
++        self.assertEqual([get(4 + i, '/passport/image?id=%d&off=0&n=1536' % seq) for i, seq in enumerate(seqs)],
++                         [b'first', b'second'])
 +
 +    def test_failed_picture_download_is_retried(self):
 +        bridge, cb, net = self.start()
@@ -567,7 +595,7 @@ index 83057a7..79e43a9 100644
 -            self.assertEqual(result.stdout.decode(),'你好，已经收到你的消息。')
 +            self.assertTrue(result.stdout.decode().startswith('你好，已经收到你的消息。'))
 diff --git a/android/tests/test_reply_cache.py b/android/tests/test_reply_cache.py
-index 9a0c093..9c331c6 100644
+index 9a0c093..61105a1 100644
 --- a/android/tests/test_reply_cache.py
 +++ b/android/tests/test_reply_cache.py
 @@ -41,6 +41,69 @@ class ReplyCacheTest(unittest.TestCase):
@@ -640,7 +668,7 @@ index 9a0c093..9c331c6 100644
  if __name__ == '__main__':
      unittest.main()
  
-@@ -112,3 +175,51 @@ class AgentBusyTest(unittest.TestCase):
+@@ -112,3 +175,57 @@ class AgentBusyTest(unittest.TestCase):
          cache.feed(event('task.status',status='running'));self.assertTrue(busy())
          cache.feed(event('task.status',status='failed'));self.assertFalse(busy())
          cache.feed(event('task.status',status='running'));cache.begin();self.assertFalse(busy())
@@ -679,6 +707,12 @@ index 9a0c093..9c331c6 100644
 +        self.assertIn('https://x/b.png',caption_text(long+' https://x/b.png'))
 +        self.assertNotIn('https://x/noimage',caption_text(long+' https://x/noimage'))
 +
++    def test_img_tag_uses_src_not_data_src(self):
++        from reply_cache import _image_link
++        for tag in ('<img src="https://x/a.png" data-src="https://x/b.png">',
++                    '<img data-src="https://x/b.png" alt="x" src="https://x/a.png">'):
++            self.assertEqual(_image_link(tag),'https://x/a.png')
++
 +    def test_row_flags_picture_and_resolves_long_url_by_seq(self):
 +        c=ReplyCache();c.begin();c.note('note')
 +        url='https://cdn.example/p.webp?sig='+'a'*1500
@@ -693,33 +727,42 @@ index 9a0c093..9c331c6 100644
 +        self.assertIsNone(c.image_url(row['seq']))
 +        self.assertIsNone(c.image_url(99))
 diff --git a/android/tests/test_system_tts.py b/android/tests/test_system_tts.py
-index 26bd344..0a30ddf 100644
+index 26bd344..8e869a7 100644
 --- a/android/tests/test_system_tts.py
 +++ b/android/tests/test_system_tts.py
-@@ -37,7 +37,8 @@ class Voice {
+@@ -37,7 +37,9 @@ class Voice {
      Set<String> getFeatures(){return missing?Set.of("notInstalled"):Set.of();}
  }
  class TextToSpeech {
 -    static final int SUCCESS=0;
 +    static final int SUCCESS=0, LANG_AVAILABLE=0;
 +    static boolean speaksChinese;
++    static Voice chosen;
      static class Engine {static final String KEY_FEATURE_NOT_INSTALLED="notInstalled";}
      static Set<Voice> available=Set.of(new Voice(false,false));
      static int created,closed;
-@@ -48,6 +49,7 @@ class TextToSpeech {
+@@ -48,6 +50,8 @@ class TextToSpeech {
      void setOnUtteranceProgressListener(UtteranceProgressListener l){listener=l;}
      Set<Voice> getVoices(){return connected&&!failConnection?available:null;}
      int setVoice(Voice voice){return connected?SUCCESS:-1;}
 +    int setLanguage(Locale locale){return connected&&!failConnection&&speaksChinese&&"zh".equals(locale.getLanguage())?LANG_AVAILABLE:-2;}
++    Voice getVoice(){return chosen;}
      String getDefaultEngine(){return "test.engine";}
      void shutdown(){closed++;connected=false;}
      void stop(){}
-@@ -83,6 +85,10 @@ class SpeechEngine {
+@@ -83,6 +87,17 @@ class SpeechEngine {
              TextToSpeech.available=Set.of(new Voice(true,false),new Voice(false,true));engine.awaitCheck();
              require(systemVoice==SystemVoice.MISSING,"network/uninstalled voice selected as offline");
              require(TextToSpeech.created==3,"missing voice data must not cause rebind loop");
 +            try{engine.systemPCM("正文。");throw new AssertionError("engine without Chinese accepted");}catch(IOException expected){}
 +            TextToSpeech.speaksChinese=true;
++            for(Voice refused:new Voice[]{null,new Voice(true,false),new Voice(false,true)}){
++                TextToSpeech.chosen=refused;engine.awaitCheck();
++                require(systemVoice==SystemVoice.MISSING,"fallback offered a voice that is not known to be offline");
++                try{engine.systemPCM("正文。");throw new AssertionError("reply text may leave the phone");}catch(IOException expected){}
++            }
++            TextToSpeech.chosen=new Voice(false,false);engine.awaitCheck();
++            require(systemVoice==SystemVoice.READY,"preview disabled although the fallback voice works");
 +            require(Arrays.equals(engine.systemPCM("正文。"),new short[]{1,2}),"Chinese engine without a listed voice stayed silent");
 +            TextToSpeech.speaksChinese=false;
              TextToSpeech.failConnection=true;engine.awaitCheck();
