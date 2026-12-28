@@ -19,12 +19,13 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 | 文件 | 说明 |
 | --- | --- |
 | `Muse-Passport-1.0.5-image-voice-full.bin` | 8 MB 完整合并镜像（从地址 `0x0` 刷入） |
+| `Muse-Passport-1.0.6-companion-debug.apk` | 配套伴侣 App 1.0.6（Android 8.0+，debug 签名，支持 `mirror=1` 镜像手机对话；Release 附件同名） |
 | `patch/reply-image.patch` | 相对上游 `664f5c2` 的全部改动（v3+v4+v5，16 个文件：新增 `muse_passport_image.c/.h`，改动 `CMakeLists.txt`、`muse_chat.h`、`muse_chat_link.c`、`muse_input.c/.h`、`muse_link.c/.h`、`muse_passport_reader.c`、`muse_speech.c`、`muse_ui.h`、`muse_ui_passport.c`、`muse_voice.c`、`muse_wifi.h`、`main/muse_glue.c`） |
 
 - 大小：4,001,792 字节
 - SHA-256：`5C209F1DEC1E2E14EDBF0224B717E721DF450E5E0D1879CBA7EB2E6BEF036A82`
 - 构建：ESP-IDF 6.0.1，`IDF_TARGET=esp32c3`，`PROJECT_VER=1.0.5`，默认配置 `sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-folotoy-passport;devices/sdkconfig.muse-passport-ble`（发布配置，空 SDK token），`CONFIG_MUSE_PHONE_BRIDGE=y`。合并镜像 = `bootloader.bin`@0x0 + `partition-table.bin`@0x10000 + `ota_data_initial.bin`@0x1d000 + `muse-gadget.bin`@0x20000（v5 app 3,870,720 字节，app 分区剩余 5%）。
-- 配套伴侣 App（Release 附件 `Muse-Passport-1.0.6-companion-debug.apk`）：在官方 1.0.5 基础上给 `reply_cache.py` 增加 `mirror=1` 支持——`page()` 在 `mirror=1` 时返回订阅缓存里任意就绪的 `message.assistant`（不再限定本设备 note），并把它改写为自锚点 `reply_to_message_id = message_id`；`speech_text()` / `reader_page()` 的锚点放宽为 `note == self.note_id` 或 `note in self.rows`。不带 `mirror=1` 时行为与官方完全一致。版本号 1.0.6（versionCode 10），debug 签名，安装前需卸载官方版 App 并重新配对。
+- 配套伴侣 App（仓库根目录与 Release 附件 `Muse-Passport-1.0.6-companion-debug.apk`，22,711,894 字节，SHA-256 `A365E81309423BBFFA1EFAFEDB45836BB93DD2E587C2D536F17F9A05E92C09D8`）：在官方 1.0.5 基础上给 `reply_cache.py` 增加 `mirror=1` 支持——`page()` 在 `mirror=1` 时返回订阅缓存里任意就绪的 `message.assistant`（不再限定本设备 note），并把它改写为自锚点 `reply_to_message_id = message_id`；`speech_text()` / `reader_page()` 的锚点放宽为 `note == self.note_id` 或 `note in self.rows`。不带 `mirror=1` 时行为与官方完全一致。版本号 1.0.6（versionCode 10），debug 签名，安装前需卸载官方版 App 并重新配对。
 - 修订记录：
   - 2026-12-27 v5：常驻轮询镜像手机对话。`muse_chat_link.c`：`poll_row(bool mirror)` 追加 `&mirror=1`（仅空闲轮询路径），重写 `muse_hatch_idle_tick()`（播种/轮询/`idle_pending` 处理/唤醒/字幕+图片+语音/15 秒超时丢弃），`s_turn` 增加 `idle_deadline`/`idle_pending`/`idle_priming`；`muse_voice.c`：`rest = rest && !muse_speech_busy()`，空闲分支每 20 ms 调 `muse_hatch_idle_tick()` 并用 `muse_state_wait_awake(1000)` 睡等，语音忙时 `pre_reset()` + 延迟 20 ms 不抢音频；`muse_input.c/.h`：新增 `muse_input_wake_for_reply()`；`muse_passport_image.c`：取消/超时/返回值/行跨度加固（见上）。配套 App 1.0.6 `reply_cache.py` 支持 `mirror=1`。
   - 2026-12-27 v4：新增“手机端对话回复监听”——`muse_chat_link.c` 的 `muse_hatch_idle_tick()`（由 `muse_voice.c` 空闲循环每 20 ms 调用）在每轮对话结束后继续轮询 `/chat/history`：收到新的 `message.assistant`（`display_text_ready` 且非空）时调用 `muse_passport_image_reply_text()` 解析显示图片、调用 `muse_speech_request(note_id, msg)` 请求伴侣 App 朗读并打印 `phone reply: %.80s`；`muse_passport_reader.c` 在页面文本变化时打印 `page x/y reply|user ready=..: …` 诊断日志。已知限制：手机端回复能否下发取决于伴侣 App 回复缓存（会话内需先有一次设备语音 note，App 才会按 note 归属返回历史行）。
