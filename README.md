@@ -4,7 +4,43 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 基于 [FalkoWing/muse-passport](https://github.com/FalkoWing/muse-passport) `passport` 分支 `664f5c2`（1.0.5）构建，
 保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）**、**v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）** 以及 **伴侣 App 1.0.8（版本号显示修复）**、**v7 代码审查修复（桥接优先/等待超时/fetch_headers/任务栈/同图去重/朗读栈回退）**。
 
-## 本次（v6 + App 1.0.7）解决的两个问题
+## v8 固件 + App 1.0.9（最新，需一起升级）
+
+| 问题 | 原因 | 处理 |
+| --- | --- | --- |
+| 朗读没有声音 | 图片功能常驻占用内存，朗读任务栈和解码器分不到足够的连续内存 | 图片缓冲改为用时分配；朗读任务栈 16 KB → 12 KB |
+| 朗读没有声音 | 部分手机语音引擎的中文离线声音用了不同的语言标记，App 认不出就报失败 | App 改为再请求一次中文语言，由引擎自选；只接受离线声音，不会上传回复文字 |
+| 朗读、轮询被卡住 | App 下载图片时停止处理其他蓝牙请求 | 图片下载改到后台 |
+| 图片不显示 | 固件只接受 400 字节以内的图片链接 | 回复只带 `image: true`；固件按消息编号请求 `/passport/image?id=<seq>&off=<偏移>&n=<长度>`，链接留在手机端 |
+| 图片不显示 | 朗读期间屏幕熄灭后，图片被放弃 | 朗读结束后先唤醒屏幕再显示，失败最多试 3 次 |
+| 连续运行数天后请求失效 | 蓝牙请求编号用到 65535 后不再分配 | 编号循环使用 |
+
+- 图片只经手机下载，**去掉了设备直连 Wi-Fi 的回退**。v8 固件必须配 App 1.0.9，旧版 App 不能给 v8 传图。
+- App 会把 `http://` 图片链接改为 `https://`，只支持 HTTP 的图片站仍无法显示。
+- 验证范围：ESP32-C3 模拟器跑通朗读解码（194 帧）和图片绘制；固件 160 项主机测试通过（跳过 1），App 49 项测试通过。**尚未在真机上验证蓝牙、喇叭和屏幕。**
+
+### 升级步骤
+
+1. 保留配对和设置，只刷 app 分区（适用于已在运行 v6/v7 的设备）：
+   ```sh
+   esptool --chip esp32c3 write_flash 0x20000 Muse-Passport-1.0.5-image-voice-v8-app-0x20000.bin
+   ```
+2. 安装 `Muse-Passport-1.0.9-companion-debug.apk`。它的 debug 签名与 1.0.8 不同，需先卸载旧版；卸载会清除 App 内的登录和设置，装好后要重新登录并连接设备。
+3. App 首页打开“语音回复”，设备端打开“回复朗读”，音量调到非 0。
+
+正常日志：`reply_speech: start session=… stack=12288`、`reply_speech: frames=<大于 0> … state=2`、`passport_image: reply image shown: 240x135, …`。
+
+### v8 校验值
+
+| 文件 | 字节 | SHA-256 |
+| --- | --- | --- |
+| `Muse-Passport-1.0.5-image-voice-full-v8.bin`（完整镜像，`0x0`） | 4,001,792 | `8E499555C950C74974BE852383667C38FBBEEC5DBADEF54757D3F86E98472552` |
+| `Muse-Passport-1.0.5-image-voice-v8-app-0x20000.bin`（仅 app，`0x20000`） | 3,870,720 | `0F66F1CD8B5FD8940F8CF3F6319262280E4919C477917766C325DEE74F639362` |
+| `Muse-Passport-1.0.9-companion-debug.apk`（versionCode 13） | 22,808,183 | `C458984A9C19E82D76A26FD4A491A097DCE516C2FAB7407B8290591F647C9CD7` |
+
+源码：`patch/reply-image-v8.patch`（固件）和 `patch/android-1.0.9.patch`（App），都是相对上游 `664f5c2` 的累计改动。
+
+## v6 + App 1.0.7 解决的两个问题
 
 ### 1. 回复朗读没有声音 —— 根因在设备端解码器分配失败
 
@@ -54,7 +90,7 @@ v6 `muse_speech.c` 修复：
 | `Muse-Passport-1.0.5-image-voice-full-v7.bin` | **v7** 8 MB 完整合并镜像（从 `0x0` 刷入；含语音/图片修复 + 代码审查 6 项修复 + 朗读栈回退）；旧版 v6 仍保留 |
 | `patch/reply-image-v7.patch` | 固件相对上游 `664f5c2` 的累计改动（v3–v7，16 个文件，60,883 字节） |
 | `Muse-Passport-1.0.5-image-voice-full-v6.bin` | **v6** 8 MB 完整合并镜像（从地址 `0x0` 刷入）；旧版 v5 仍保留为 `Muse-Passport-1.0.5-image-voice-full.bin` |
-| `Muse-Passport-1.0.8-companion-debug.apk` | **最新** 配套伴侣 App **1.0.8**（Android 8.0+，debug 签名，versionCode 12；“社区项目”底部版本号改为动态读取当前 App 版本，不再写死 1.0.2；User-Agent 1.0.8；含 `mirror=1`、caption 图片链接保留、手机端下载转 JPEG 与全部朗读代码）；旧版 1.0.7 / 1.0.6 仍保留 |
+| `Muse-Passport-1.0.8-companion-debug.apk` | 配套伴侣 App **1.0.8**（Android 8.0+，debug 签名，versionCode 12；“社区项目”底部版本号改为动态读取当前 App 版本，不再写死 1.0.2；User-Agent 1.0.8；含 `mirror=1`、caption 图片链接保留、手机端下载转 JPEG 与全部朗读代码）；旧版 1.0.7 / 1.0.6 仍保留 |
 | `Muse-Passport-1.0.7-companion-debug.apk` | 上一版 App 1.0.7（versionCode 11） |
 | `patch/reply-image.patch` | 固件相对上游 `664f5c2` 的全部改动（v3–v6，16 个文件，含 `muse_speech.c` 朗读修复） |
 | `patch/android-1.0.8.patch` | Android 伴侣 App 相对基线的累计改动（1.0.7 + 1.0.8：`ReplyImage.java`、`BridgeService`、`passport_bridge.py`、`reply_cache.py`、`MainActivity.java`、`build.gradle`、测试） |
@@ -90,7 +126,7 @@ v6 `muse_speech.c` 修复：
 ## 刷机
 
 ```sh
-esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v7.bin
+esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v8.bin
 ```
 
 - 只刷 app 分区保留配对/Wi-Fi（v7 实机即用此方式覆盖 v6）：`esptool --chip esp32c3 write_flash 0x20000 muse-gadget.bin`（v7 app 在 `esp32/build-muse-folotoy-passport-release/muse-gadget.bin`）。
@@ -100,6 +136,8 @@ esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v7.b
 - 升级 App 前需先卸载官方版（签名不同），然后在伴侣 App 里重新连接 `MuseGadget-XXXXXX` 并输入六位配对码。
 
 ## 使用条件与排障
+
+以下图片日志和 Wi-Fi 回退说明适用于 v6/v7；v8 见上文。
 
 - 语音回复：设备端“回复朗读”开启、音量非 0；App 首页“语音回复”打开；手机首选 TTS 引擎需为标准 `TextToSpeech` 支持中文的引擎（如系统语音/Google 语音）。蓝牙 MTU ≥ 140。
 - 回复图片：
@@ -114,7 +152,9 @@ esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v7.b
 ```sh
 git clone --branch passport https://github.com/FalkoWing/muse-passport.git
 cd muse-passport
-git apply patch/reply-image-v7.patch
+git checkout 664f5c2
+git apply /path/to/patch/reply-image-v8.patch
+git apply /path/to/patch/android-1.0.9.patch
 ```
 
 ## 已知说明
