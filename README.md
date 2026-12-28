@@ -2,7 +2,7 @@
 
 FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）固件：
 基于 [FalkoWing/muse-passport](https://github.com/FalkoWing/muse-passport) `passport` 分支 `664f5c2`（1.0.5）构建，
-保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）** 以及 **v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）**。
+保留 1.0.5 全部功能，并加入 **回复图片显示**、**v5 常驻轮询镜像手机对话（文字 + 图片推送 + 语音朗读）**、**v6 语音朗读修复 + 手机桥接图片（无 Wi-Fi 也能看图、支持 PNG/WebP）** 以及 **伴侣 App 1.0.8（版本号显示修复）**。
 
 ## 本次（v6 + App 1.0.7）解决的两个问题
 
@@ -37,15 +37,23 @@ v6 `muse_speech.c` 修复：
 | 文件 | 说明 |
 | --- | --- |
 | `Muse-Passport-1.0.5-image-voice-full-v6.bin` | **v6** 8 MB 完整合并镜像（从地址 `0x0` 刷入）；旧版 v5 仍保留为 `Muse-Passport-1.0.5-image-voice-full.bin` |
-| `Muse-Passport-1.0.7-companion-debug.apk` | 配套伴侣 App **1.0.7**（Android 8.0+，debug 签名，versionCode 11；含 `mirror=1`、caption 图片链接保留、手机端下载转 JPEG）；旧版 1.0.6 仍保留 |
-| `patch/reply-image.patch` | 固件相对上游 `664f5c2` 的全部改动（v3–v6，16 个文件） |
-| `patch/android-1.0.7.patch` | Android 伴侣 App 相对基线的改动（`ReplyImage.java`、`BridgeService`、`passport_bridge.py`、`reply_cache.py`、`build.gradle`、测试） |
+| `Muse-Passport-1.0.8-companion-debug.apk` | **最新** 配套伴侣 App **1.0.8**（Android 8.0+，debug 签名，versionCode 12；“社区项目”底部版本号改为动态读取当前 App 版本，不再写死 1.0.2；User-Agent 1.0.8；含 `mirror=1`、caption 图片链接保留、手机端下载转 JPEG 与全部朗读代码）；旧版 1.0.7 / 1.0.6 仍保留 |
+| `Muse-Passport-1.0.7-companion-debug.apk` | 上一版 App 1.0.7（versionCode 11） |
+| `patch/reply-image.patch` | 固件相对上游 `664f5c2` 的全部改动（v3–v6，16 个文件，含 `muse_speech.c` 朗读修复） |
+| `patch/android-1.0.8.patch` | Android 伴侣 App 相对基线的累计改动（1.0.7 + 1.0.8：`ReplyImage.java`、`BridgeService`、`passport_bridge.py`、`reply_cache.py`、`MainActivity.java`、`build.gradle`、测试） |
+| `patch/android-1.0.7.patch` | 1.0.7 时的 Android 改动快照 |
 
 - **V6 bin**：4,001,792 字节，SHA-256 `52BEE8A27418AA21FCBF8093EE0BD34DA6BA579C4A0F68F7382EECB70CA29D37`
   （合并 = `bootloader.bin`@0x0 + `partition-table.bin`@0x10000 + `ota_data_initial.bin`@0x1d000 + `muse-gadget.bin`@0x20000；app 3,870,720 字节，ESP-IDF 6.0.1，`IDF_TARGET=esp32c3`，`PROJECT_VER=1.0.5`）。
 - **App 1.0.7 APK**：22,711,898 字节，SHA-256 `AE63A0772581FAC498F0613EC0F80E41F4CCA6E225A1C9350B8EAC705F21BBCC`（versionCode 11，debug 签名）。
+- **App 1.0.8 APK**：22,711,898 字节，SHA-256 `E42B461591A8E4B37C3E1B45B6287F3379D02FDE2DB0B0CD9E96DBEDA06C5597`（versionCode 12，debug 签名；设置页“社区项目 · 1.0.8”由 PackageManager 动态读取 versionName）。
 
 ## 修订记录
+
+- 2026-12-28 **App 1.0.8**：
+  - `MainActivity.java`：“社区项目 · 1.0.2”改为动态读取 `PackageManager.getPackageInfo().versionName`，显示当前版本（1.0.8）。
+  - `passport_bridge.py` / `ReplyImage.java`：User-Agent 同步为 `MusePassport/1.0.8`。
+  - `app/build.gradle`：versionCode 12 / versionName 1.0.8；其余朗读（`SpeechEngine` 调用链）、图片桥接、caption 代码与 1.0.7 一致，44 项单测通过（跳过 2）。
 
 - 2026-12-28 **v6 + App 1.0.7**：
   - 固件 `muse_speech.c`：Opus 解码器预分配（修“朗读无声”根因）、play 任务栈 16 KB、新增 `start session / decoder alloc failed / task alloc failed / heap_free` 日志。
@@ -68,7 +76,7 @@ esptool --chip esp32c3 write_flash 0x0 Muse-Passport-1.0.5-image-voice-full-v6.b
 
 - 语音回复：设备端“回复朗读”开启、音量非 0；App 首页“语音回复”打开；手机首选 TTS 引擎需为标准 `TextToSpeech` 支持中文的引擎（如系统语音/Google 语音）。蓝牙 MTU ≥ 140。
 - 回复图片：
-  - 无 Wi-Fi 时由伴侣 App 1.0.7 代下（支持 JPG/PNG/WebP/GIF/BMP 并转 JPEG），设备端日志：`passport_image: reply image queued` → `reply image fetch via phone (heap …)` → `phone bridge stream opened` → `drawing WxH JPEG (… shown, 1/n) at y=…` → `reply image shown`。
+  - 无 Wi-Fi 时由伴侣 App 1.0.7/1.0.8 代下（支持 JPG/PNG/WebP/GIF/BMP 并转 JPEG），设备端日志：`passport_image: reply image queued` → `reply image fetch via phone (heap …)` → `phone bridge stream opened` → `drawing WxH JPEG (… shown, 1/n) at y=…` → `reply image shown`。
   - App 端 logcat 标签 `MuseReplyImage`：`converted 1920x1080 image/png -> 240x135 JPEG (sample 4)`、`picture ready: …B -> …B JPEG`、`picture HTTP 404`。
   - 有 Wi-Fi（或 App 未连接但保存过 Wi-Fi）时回退设备直连 HTTPS，仍只支持 baseline JPEG。
   - 失败关键字：`phone bridge image answered -1/404`、`JPEG draw bridge stream failed / cancelled / incomplete`、`reply image not shown`。
