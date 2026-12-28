@@ -1,0 +1,2405 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index adaeadd..8e0f9cf 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -11,8 +11,8 @@ android {
+         applicationId 'ai.muse.passport'
+         minSdk 26
+         targetSdk 35
+-        versionCode 9
+-        versionName '1.0.5'
++        versionCode 25
++        versionName '1.0.19'
+         ndk { abiFilters 'arm64-v8a' }
+         externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
+     }
+diff --git a/android/app/src/main/java/ai/muse/passport/BridgeService.java b/android/app/src/main/java/ai/muse/passport/BridgeService.java
+index fffeaf1..fde9b45 100644
+--- a/android/app/src/main/java/ai/muse/passport/BridgeService.java
++++ b/android/app/src/main/java/ai/muse/passport/BridgeService.java
+@@ -283,10 +283,23 @@ public final class BridgeService extends Service {
+         return (speechSupported?(speechFollowSupported?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\"}":"{\"reply_speech\":\"opus-16000-60-v1\"}"):"").getBytes(StandardCharsets.UTF_8);
+     }
+     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}
++    /** Reply picture for the Passport: download, scale and re-encode as JPEG. */
++    public byte[] replyImage(String url) {
++        return ReplyImage.fetch(url);
++    }
++    /** The same for a picture sent inside the message instead of as a link. */
++    public byte[] replyImageFile(byte[] file) {
++        return ReplyImage.convert(file);
++    }
+     public void replySpeech(long session,String text,long limit,long connection,boolean follow) {
+         if(!speechSupported || connection!=epoch)return;
+         speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported);
+     }
++    /** A reply that brings its own sound: play it, or read `text` aloud if that fails. */
++    public void replyAudio(long session,String url,byte[] file,String text,long limit,long connection,boolean follow) {
++        if(!speechSupported || connection!=epoch)return;
++        speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported,new ReplyAudio.Source(url,file));
++    }
+     private void clearConnection() {
+         speechSupported=false; speechFollowSupported=false; speech.stop();
+         epoch++; stopScan(); subscribed=false; rx=null; protocol.reset();
+diff --git a/android/app/src/main/java/ai/muse/passport/DownloadFailure.java b/android/app/src/main/java/ai/muse/passport/DownloadFailure.java
+new file mode 100644
+index 0000000..138aa77
+--- /dev/null
++++ b/android/app/src/main/java/ai/muse/passport/DownloadFailure.java
+@@ -0,0 +1,22 @@
++package ai.muse.passport;
++import java.net.*;
++import java.security.cert.CertificateException;
++import javax.net.ssl.*;
++
++/** Why a file could not be fetched, without the link or the raw exception text. */
++final class DownloadFailure {
++    private DownloadFailure(){}
++    static String describe(Throwable error) {
++        boolean tls=false;
++        for(Throwable cause=error;cause!=null;cause=cause.getCause()) {
++            if(cause instanceof CertificateException || cause instanceof SSLPeerUnverifiedException)return "网站证书不受信任，可能被 VPN、代理或网络拦截，请检查手机时间和 VPN";
++            if(cause instanceof UnknownHostException)return "域名解析失败，请检查网络和 VPN 规则";
++            if(cause instanceof SocketTimeoutException)return "连接超时，请检查网络和 VPN 规则";
++            if(cause instanceof ConnectException)return "无法连接网站，请检查网络和 VPN 规则";
++            tls|=cause instanceof SSLException;
++        }
++        return tls?"加密连接被中断，请检查网络和 VPN 规则":error.getClass().getSimpleName();
++    }
++    /** Only Muse's own hosts are named. */
++    static String site(String host) {return host.equals("muse.ai") || host.endsWith(".muse.ai")?"（"+host+"）":"";}
++}
+diff --git a/android/app/src/main/java/ai/muse/passport/MainActivity.java b/android/app/src/main/java/ai/muse/passport/MainActivity.java
+index 19d59cd..978aa41 100644
+--- a/android/app/src/main/java/ai/muse/passport/MainActivity.java
++++ b/android/app/src/main/java/ai/muse/passport/MainActivity.java
+@@ -12,6 +12,8 @@ import android.graphics.drawable.GradientDrawable;
+ import android.os.*;
+ import android.view.*;
+ import android.widget.*;
++import com.chaquo.python.PyObject;
++import com.chaquo.python.Python;
+ import java.util.*;
+ 
+ /** A device companion: select Passport, connect, then talk on the device. */
+@@ -104,7 +106,7 @@ public final class MainActivity extends Activity {
+         settings=button("设备设置",false);settings.setOnClickListener(v->deviceSettings());add(device,settings,8);
+         LinearLayout speech=card(box,16);
+         add(speech,text("语音回复",18,INK,true),0);
+-        add(speech,text("默认使用本机 TTS，将 Muse 的文字回复朗读到 Passport，无需云端账号，也不会为语音合成上传回复文字。",14,MUTED,false),10);
++        add(speech,text("默认使用本机 TTS，将 Muse 的文字回复朗读到 Passport，无需云端账号，也不会为语音合成上传回复文字。Muse 直接发来的语音和音频会播放原声。",14,MUTED,false),10);
+         speechSource=text("",16,INK,true);add(speech,speechSource,12);
+         localVoiceState=text("正在检查本机中文语音…",14,MUTED,false);add(speech,localVoiceState,10);
+         downloadVoice=button("下载中文声包",false);downloadVoice.setVisibility(View.GONE);downloadVoice.setOnClickListener(v->downloadSystemVoice());add(speech,downloadVoice,8);
+@@ -114,13 +116,33 @@ public final class MainActivity extends Activity {
+         add(speech,text("云端未配置或未开启时使用本机 TTS；开播前失败也会回退本机。已开播后失败只停止本条，文字仍可阅读。",14,MUTED,false),10);
+         speechState=text(SpeechEngine.status,14,MUTED,false);add(speech,speechState,10);
+         add(speech,text("朗读开关和音量在 Passport 菜单中设置。播放中短按 OK 停止，按住 OK 开始新录音。",14,MUTED,false),10);
++        LinearLayout audio=card(box,16);
++        add(audio,text("图片和语音诊断",18,INK,true),0);
++        add(audio,text("如果图片没显示或语音没播放：点“清空记录”，让 Muse 再发一条，然后点“复制结果”发给开发者。只记录字段名、类型和长度，不含聊天内容、完整链接和密钥。",14,MUTED,false),10);
++        Button clear=button("清空记录",false);clear.setOnClickListener(v->diagnostic("clear"));add(audio,clear,12);
++        Button copy=button("复制结果",false);copy.setOnClickListener(v->diagnostic("report"));add(audio,copy,8);
+         LinearLayout guide=card(box,16);
+         add(guide,text("开始对话",18,INK,true),0);
+         add(guide,text("01  按住 OK 说话，松开发送\n02  短按上下键，阅读转录与回复\n03  长按下键，打开设备设置",15,INK,false),14);
+         add(guide,text("首次使用先刷入配套固件，在本应用设备设置中保存 SDK token，再到 Muse App 完成账号与 Wi-Fi 初始化。日常对话使用手机网络。蓝牙配对请输入设备显示的六位数字。",14,MUTED,false),14);
+-        TextView about=text("社区项目 · 1.0.2\n使用手机当前网络。网络受限时，请确保本应用可以连接 Muse。",12,MUTED,false);about.setGravity(Gravity.CENTER);add(box,about,24);
++        String appVersion="";try{appVersion=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(PackageManager.NameNotFoundException ignored){}if(appVersion==null)appVersion="";
++        TextView about=text("社区项目 · "+appVersion+"\n使用手机当前网络。网络受限时，请确保本应用可以连接 Muse。",12,MUTED,false);about.setGravity(Gravity.CENTER);add(box,about,24);
+         setContentView(scroll);
+     }
++    private void diagnostic(String action) {
++        if(!Python.isStarted()){Toast.makeText(this,"请先连接 Passport",Toast.LENGTH_LONG).show();return;}
++        new Thread(()->{
++            PyObject result=Python.getInstance().getModule("message_shape").callAttr(action);
++            String shapes=result==null?"":result.toString();
++            String report=shapes.isEmpty()?"":"最近一次图片："+ReplyImage.result+"\n最近一次音频："+ReplyAudio.result+"\n\n"+shapes;
++            runOnUiThread(()->{
++                if(action.equals("clear")){ReplyAudio.result=ReplyAudio.NONE;Toast.makeText(this,"已清空，请让 Muse 重新发送",Toast.LENGTH_LONG).show();return;}
++                if(report.isEmpty()){Toast.makeText(this,"还没有收到 Muse 消息",Toast.LENGTH_LONG).show();return;}
++                ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Muse 诊断",report));
++                new AlertDialog.Builder(this).setTitle("已复制，可直接粘贴发送").setMessage(report).setPositiveButton("关闭",null).show();
++            });
++        },"AudioDiagnostic").start();
++    }
+     private void deviceSettings() {
+         new AlertDialog.Builder(this).setTitle("设备设置")
+                 .setMessage((BridgeService.sdkTokenConfigured?"SDK token 已设置。":"尚未设置 SDK token。")
+diff --git a/android/app/src/main/java/ai/muse/passport/MonoResampler.java b/android/app/src/main/java/ai/muse/passport/MonoResampler.java
+new file mode 100644
+index 0000000..a56da7b
+--- /dev/null
++++ b/android/app/src/main/java/ai/muse/passport/MonoResampler.java
+@@ -0,0 +1,45 @@
++package ai.muse.passport;
++import java.util.Arrays;
++
++/** Streaming mono resampler to 16 kHz. The low-pass keeps treble from folding into speech. */
++public final class MonoResampler {
++    private static final int OUT=16000,PHASES=128,LOBES=8;
++    private final double step;
++    private final int half;
++    private final float[][] taps;
++    private float[] held;
++    private double position;   // of the next output sample, within held
++    private long in,out;
++
++    public MonoResampler(int rate) {
++        if(rate<4000 || rate>384000)throw new IllegalArgumentException("sample rate");
++        step=(double)rate/OUT;half=(int)Math.ceil(LOBES*Math.max(1,step));
++        held=new float[half];position=half;   // silence before the first sample
++        taps=new float[PHASES+1][2*half];
++        double cutoff=Math.min(1,1/step)*.94;
++        for(int phase=0;phase<=PHASES;phase++) {
++            double sum=0;
++            for(int i=0;i<2*half;i++) {
++                double x=i-half+1-(double)phase/PHASES,angle=Math.PI*x*cutoff;
++                double window=Math.abs(x)>=half?0:.5+.5*Math.cos(Math.PI*x/half);
++                sum+=taps[phase][i]=(float)((x==0?1:Math.sin(angle)/angle)*window);
++            }
++            for(int i=0;i<2*half;i++)taps[phase][i]/=(float)sum;
++        }
++    }
++    public short[] feed(float[] samples) {in+=samples.length;return convert(samples,Long.MAX_VALUE);}
++    public short[] finish() {return convert(new float[half+1],(long)Math.ceil(in/step));}
++    private short[] convert(float[] samples,long total) {
++        float[] all=Arrays.copyOf(held,held.length+samples.length);System.arraycopy(samples,0,all,held.length,samples.length);
++        short[] result=new short[(int)(all.length/step)+2];int count=0;
++        while((int)position+half<all.length && out<total) {
++            int at=(int)position;float[] tap=taps[(int)Math.round((position-at)*PHASES)];float sum=0;
++            for(int i=0;i<tap.length;i++)sum+=all[at-half+1+i]*tap[i];
++            result[count++]=(short)Math.max(-32768,Math.min(32767,Math.round(sum*32768)));
++            position+=step;out++;
++        }
++        int drop=Math.max(0,Math.min(all.length,(int)position-half+1));
++        held=Arrays.copyOfRange(all,drop,all.length);position-=drop;
++        return Arrays.copyOf(result,count);
++    }
++}
+diff --git a/android/app/src/main/java/ai/muse/passport/Network.java b/android/app/src/main/java/ai/muse/passport/Network.java
+index aa90184..8827e62 100644
+--- a/android/app/src/main/java/ai/muse/passport/Network.java
++++ b/android/app/src/main/java/ai/muse/passport/Network.java
+@@ -49,11 +49,15 @@ public final class Network implements AutoCloseable {
+             while ((n=input.read(chunk))!=-1) { output.write(chunk,0,n); if (output.size()>1024*1024) throw new IOException("API 响应过大"); }
+             byte[] bytes=output.toByteArray();
+             if (bytes.length>1024*1024) throw new IOException("API 响应过大");
+-            return new JSONObject().put("status",r.code()).put("body",new String(bytes,java.nio.charset.StandardCharsets.UTF_8)).toString();
++            return new JSONObject().put("status",r.code()).put("retry_after",retryAfter(r.header("Retry-After"))).put("body",new String(bytes,java.nio.charset.StandardCharsets.UTF_8)).toString();
+         } catch (IOException error) {
+             throw new IOException(failureReason(error));
+         }
+     }
++    /** Seconds; the header may also be a date, which is treated as absent. */
++    private static int retryAfter(String value) {
++        try{return value==null?0:Math.max(0,Integer.parseInt(value.trim()));}catch(NumberFormatException e){return 0;}
++    }
+     public Channel open(String url,String headers) throws Exception {
+         Channel c=new Channel(); c.socket=client.newWebSocket(request(url,headers).build(),c);
+         if (!c.opened.await(25,TimeUnit.SECONDS)) { c.close(); throw new IOException("PASSPORT_NET_TIMEOUT"); }
+@@ -72,7 +76,7 @@ public final class Network implements AutoCloseable {
+         }
+         @Override public void onMessage(WebSocket ws,String text) { failure="Muse 返回非二进制协议"; close(); }
+         @Override public void onFailure(WebSocket ws,Throwable t,Response r) {
+-            failure=r==null?failureReason(t):"PASSPORT_WS_HTTP_"+r.code(); closed.set(true); opened.countDown();
++            failure=r==null?failureReason(t):"PASSPORT_WS_HTTP_"+r.code()+(r.code()==429?"_RETRY_"+retryAfter(r.header("Retry-After")):""); closed.set(true); opened.countDown();
+         }
+         @Override public void onClosed(WebSocket ws,int code,String reason) { closed.set(true); opened.countDown(); }
+         @Override public void onClosing(WebSocket ws,int code,String reason) { ws.close(code,null); closed.set(true); }
+diff --git a/android/app/src/main/java/ai/muse/passport/ReplyAudio.java b/android/app/src/main/java/ai/muse/passport/ReplyAudio.java
+new file mode 100644
+index 0000000..8846592
+--- /dev/null
++++ b/android/app/src/main/java/ai/muse/passport/ReplyAudio.java
+@@ -0,0 +1,128 @@
++package ai.muse.passport;
++import android.media.*;
++import java.io.*;
++import java.nio.*;
++import java.util.concurrent.TimeUnit;
++import okhttp3.*;
++
++/** Fetches and decodes the voice or audio file of a reply, as 16 kHz mono PCM. */
++final class ReplyAudio {
++    static final String NONE="Passport 还没有请求播放音频";
++    static volatile String result=NONE;
++    private static final long MAX_BYTES=50L*1024*1024;
++    private static final OkHttpClient CLIENT=new OkHttpClient.Builder().connectTimeout(15,TimeUnit.SECONDS)
++            .readTimeout(20,TimeUnit.SECONDS).build();
++    private static final long BUDGET=50_000; // the device waits 60 s
++    private static final long[] DELAYS={1000,2000,4000};
++    static final class Source {
++        final String url;final byte[] file;
++        Source(String url,byte[] file){this.url=url;this.file=file;}
++    }
++    interface Sink {void accept(short[] samples) throws Exception;}
++    interface Check extends Retry.Check {}
++    interface CallHolder {void set(Call call);}
++    private static class Failure extends IOException {Failure(String message){super(message);}}
++    private static final class TooLarge extends Failure implements Retry.Permanent {TooLarge(){super("音频超过 50 MB");}}
++    private static final class RateLimited extends Failure implements Retry.Permanent {RateLimited(){super("下载失败 HTTP 429，Muse 限流，请稍后再试");}}
++    private ReplyAudio(){}
++
++    /** For the diagnostic report: never contains the link. */
++    static String reason(Exception e){return e instanceof Failure?e.getMessage():DownloadFailure.describe(e);}
++
++    static void play(Source source,File directory,Sink sink,Check check,CallHolder calls) throws Exception {
++        File file=File.createTempFile("reply-",".audio",directory);
++        try {
++            if(source.file!=null)try(OutputStream out=new FileOutputStream(file)){out.write(source.file);}
++            else Retry.run(BUDGET,DELAYS,check,left->download(source.url,file,left,check,calls)); // Muse may announce a file before it can be fetched
++            decode(file,sink,check);
++        }finally{if(!file.delete())file.deleteOnExit();}
++    }
++    private static void download(String url,File file,long timeout,Check check,CallHolder calls) throws Exception {
++        // The app allows no cleartext traffic.
++        if(url.regionMatches(true,0,"http://",0,7))url="https://"+url.substring(7);
++        Call call=CLIENT.newCall(new Request.Builder().url(url).header("User-Agent","Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.19")
++                .header("Accept","audio/*,*/*;q=0.8").build());
++        call.timeout().timeout(timeout,TimeUnit.MILLISECONDS);calls.set(call);
++        try(Response response=execute(call)) {
++            if(response.code()==429)throw new RateLimited();
++            if(!response.isSuccessful() || response.body()==null)throw new Failure("下载失败 HTTP "+response.code());
++            MediaType type=response.body().contentType();
++            if(type!=null && type.type().equals("text"))throw new Failure("链接是网页，不是音频文件");
++            try(InputStream in=response.body().byteStream();OutputStream out=new FileOutputStream(file)) {
++                byte[] buffer=new byte[16384];long total=0;
++                for(int n;(n=in.read(buffer))>0;){
++                    check.run();total+=n;if(total>MAX_BYTES)throw new TooLarge();
++                    out.write(buffer,0,n);
++                }
++                if(total==0)throw new Failure("音频文件为空");
++            }
++        }finally{calls.set(null);}
++    }
++    private static Response execute(Call call) throws IOException {
++        try{return call.execute();}
++        catch(IOException e){if(call.isCanceled())throw e;throw new Failure(DownloadFailure.describe(e)+DownloadFailure.site(call.request().url().host()));}
++    }
++    static void decode(File file,Sink sink,Check check) throws Exception {
++        MediaExtractor extractor=new MediaExtractor();MediaCodec codec=null;
++        try(FileInputStream input=new FileInputStream(file)) {
++            MediaFormat format=null;
++            try{extractor.setDataSource(input.getFD());}catch(IOException e){throw new Failure("手机无法识别音频格式");}
++            for(int i=0;i<extractor.getTrackCount() && format==null;i++) {
++                MediaFormat track=extractor.getTrackFormat(i);String mime=track.getString(MediaFormat.KEY_MIME);
++                if(mime!=null && mime.startsWith("audio/")){extractor.selectTrack(i);format=track;}
++            }
++            if(format==null)throw new Failure("文件里没有音频");
++            codec=MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
++            codec.configure(format,null,null,0);codec.start();
++            MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();MonoResampler resampler=null;
++            int rate=format.getInteger(MediaFormat.KEY_SAMPLE_RATE),channels=format.getInteger(MediaFormat.KEY_CHANNEL_COUNT),encoding=AudioFormat.ENCODING_PCM_16BIT;
++            boolean sent=false,any=false;long progress=System.nanoTime();
++            while(true) {
++                check.run();
++                if(!sent) {
++                    int at=codec.dequeueInputBuffer(5000);
++                    if(at>=0) {
++                        int size=extractor.readSampleData(codec.getInputBuffer(at),0);
++                        sent=size<0;
++                        codec.queueInputBuffer(at,0,Math.max(0,size),sent?0:extractor.getSampleTime(),sent?MediaCodec.BUFFER_FLAG_END_OF_STREAM:0);
++                        if(!sent)extractor.advance();
++                    }
++                }
++                int at=codec.dequeueOutputBuffer(info,5000);
++                if(at==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
++                    MediaFormat output=codec.getOutputFormat();
++                    rate=output.getInteger(MediaFormat.KEY_SAMPLE_RATE);channels=output.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
++                    if(output.containsKey(MediaFormat.KEY_PCM_ENCODING))encoding=output.getInteger(MediaFormat.KEY_PCM_ENCODING);
++                    if(resampler!=null)sink.accept(resampler.finish());
++                    resampler=null;
++                } else if(at>=0) {
++                    ByteBuffer buffer=codec.getOutputBuffer(at);float[] mono=new float[0];
++                    if(buffer!=null && info.size>0) {
++                        buffer.position(info.offset);buffer.limit(info.offset+info.size);
++                        mono=mono(buffer.order(ByteOrder.nativeOrder()),channels,encoding);
++                    }
++                    codec.releaseOutputBuffer(at,false);
++                    if(mono.length>0) {
++                        if(resampler==null)resampler=new MonoResampler(rate);
++                        any=true;sink.accept(resampler.feed(mono)); // blocks at playback speed
++                    }
++                    progress=System.nanoTime();
++                    if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)break;
++                } else if(System.nanoTime()-progress>TimeUnit.SECONDS.toNanos(10))throw new Failure("音频解码没有响应");
++            }
++            if(!any)throw new Failure("音频没有声音数据");
++            sink.accept(resampler.finish());
++        }catch(IllegalArgumentException | IllegalStateException e){throw new Failure("手机无法解码这个音频");}
++        finally{if(codec!=null)codec.release();extractor.release();}
++    }
++    private static float[] mono(ByteBuffer buffer,int channels,int encoding) throws IOException {
++        int width=encoding==AudioFormat.ENCODING_PCM_FLOAT?4:encoding==AudioFormat.ENCODING_PCM_16BIT?2:0;
++        if(width==0 || channels<1)throw new Failure("不支持的音频采样格式");
++        float[] mono=new float[buffer.remaining()/(width*channels)];
++        for(int i=0;i<mono.length;i++) {
++            float sum=0;for(int c=0;c<channels;c++)sum+=width==4?buffer.getFloat():buffer.getShort()/32768f;
++            mono[i]=sum/channels;
++        }
++        return mono;
++    }
++}
+diff --git a/android/app/src/main/java/ai/muse/passport/ReplyImage.java b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
+new file mode 100644
+index 0000000..762c5b2
+--- /dev/null
++++ b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
+@@ -0,0 +1,155 @@
++package ai.muse.passport;
++
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.Rect;
++import android.util.Log;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.concurrent.TimeUnit;
++
++import okhttp3.OkHttpClient;
++import okhttp3.Request;
++import okhttp3.Response;
++
++/**
++ * Fetches a picture link from the conversation for the Passport and turns it
++ * into a small baseline JPEG (<= 240x161, the reply image area on the ST7789).
++ * The phone handles PNG / WebP / GIF / BMP and alpha, so the device only ever
++ * sees a plain JPEG streamed over the BLE request channel.
++ */
++final class ReplyImage {
++    private static final String TAG = "MuseReplyImage";
++    static final int MAX_W = 240;
++    static final int MAX_H = 161;
++    private static final int MAX_BYTES = 8 * 1024 * 1024;
++    private static final int QUALITY = 78;
++
++    private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
++            .connectTimeout(15, TimeUnit.SECONDS)
++            .readTimeout(25, TimeUnit.SECONDS)
++            .callTimeout(40, TimeUnit.SECONDS)
++            .followRedirects(true)
++            .followSslRedirects(true)
++            .build();
++
++    /** For the diagnostic report: never contains the link. */
++    static volatile String result = "Passport 还没有请求过图片";
++
++    private ReplyImage() {}
++
++    static byte[] convert(byte[] raw) {
++        byte[] jpeg;
++        try {
++            jpeg = toJpeg(raw, "inline");
++        } catch (RuntimeException e) {
++            Log.w(TAG, "inline picture failed: " + e);
++            jpeg = null;
++        }
++        result = jpeg == null ? "图片格式无法解码（" + raw.length + " 字节）" : "已转换为 " + jpeg.length + " 字节，等待 Passport 显示";
++        return jpeg;
++    }
++
++    /** Blocking; called from a background thread by passport_bridge.py. */
++    static byte[] fetch(String url) {
++        if (url == null) return null;
++        String u = url.trim();
++        if (!(u.startsWith("http://") || u.startsWith("https://"))) {
++            Log.w(TAG, "unsupported url scheme");
++            return null;
++        }
++        // The app allows no cleartext traffic, and picture hosts all serve HTTPS.
++        if (u.startsWith("http://")) u = "https://" + u.substring(7);
++        try {
++            Request req = new Request.Builder()
++                    .url(u)
++                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.19")
++                    .header("Accept", "image/*,*/*;q=0.8")
++                    .build();
++            try (Response resp = CLIENT.newCall(req).execute()) {
++                if (!resp.isSuccessful() || resp.body() == null) {
++                    Log.w(TAG, "picture HTTP " + resp.code());
++                    result = "图片下载失败 HTTP " + resp.code();
++                    return null;
++                }
++                byte[] raw = readLimited(resp.body().byteStream());
++                if (raw == null || raw.length == 0) {
++                    Log.w(TAG, "picture empty or over " + MAX_BYTES + " bytes");
++                    result = "图片为空或超过 8 MB";
++                    return null;
++                }
++                byte[] jpeg = convert(raw);
++                if (jpeg != null) {
++                    Log.i(TAG, "picture ready: " + raw.length + "B -> " + jpeg.length + "B JPEG");
++                }
++                return jpeg;
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "picture fetch failed: " + e);
++            result = "图片下载失败 " + e.getClass().getSimpleName();
++            return null;
++        }
++    }
++
++    private static byte[] readLimited(InputStream in) throws IOException {
++        ByteArrayOutputStream out = new ByteArrayOutputStream(32768);
++        byte[] buf = new byte[8192];
++        int n;
++        while ((n = in.read(buf)) > 0) {
++            if (out.size() + n > MAX_BYTES) return null;
++            out.write(buf, 0, n);
++        }
++        return out.toByteArray();
++    }
++
++    private static byte[] toJpeg(byte[] raw, String url) {
++        BitmapFactory.Options bounds = new BitmapFactory.Options();
++        bounds.inJustDecodeBounds = true;
++        BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
++        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
++            Log.w(TAG, "not a decodable image (" + bounds.outMimeType + ") " + url);
++            return null;
++        }
++        int sample = 1;
++        while ((bounds.outWidth / (sample * 2)) >= MAX_W
++                || (bounds.outHeight / (sample * 2)) >= MAX_H) {
++            sample *= 2;
++        }
++        BitmapFactory.Options opts = new BitmapFactory.Options();
++        opts.inSampleSize = sample;
++        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
++        Bitmap src = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
++        if (src == null) {
++            Log.w(TAG, "decode failed (" + bounds.outMimeType + ")");
++            return null;
++        }
++        int sw = src.getWidth(), sh = src.getHeight();
++        float scale = Math.min((float) MAX_W / sw, (float) MAX_H / sh);
++        if (scale > 1f && sw >= 8 && sh >= 8) scale = 1f; // keep small pictures as they are
++        int w = Math.max(1, Math.round(sw * scale));
++        int h = Math.max(1, Math.round(sh * scale));
++        if (w < 8 || h < 8) { // the firmware refuses pictures under 8px
++            float up = Math.max(8f / w, 8f / h);
++            w = Math.min(MAX_W, Math.max(8, Math.round(w * up)));
++            h = Math.min(MAX_H, Math.max(8, Math.round(h * up)));
++        }
++        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
++        Canvas c = new Canvas(out);
++        c.drawColor(Color.WHITE); // transparent PNG/WebP becomes white, not black
++        Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
++        c.drawBitmap(src, new Rect(0, 0, sw, sh), new Rect(0, 0, w, h), p);
++        ByteArrayOutputStream jpg = new ByteArrayOutputStream(16384);
++        boolean ok = out.compress(Bitmap.CompressFormat.JPEG, QUALITY, jpg);
++        src.recycle();
++        out.recycle();
++        if (!ok) return null;
++        Log.i(TAG, "converted " + bounds.outWidth + "x" + bounds.outHeight + " " + bounds.outMimeType
++                + " -> " + w + "x" + h + " JPEG (sample " + sample + ")");
++        return jpg.toByteArray();
++    }
++}
+\ No newline at end of file
+diff --git a/android/app/src/main/java/ai/muse/passport/Retry.java b/android/app/src/main/java/ai/muse/passport/Retry.java
+new file mode 100644
+index 0000000..6da7536
+--- /dev/null
++++ b/android/app/src/main/java/ai/muse/passport/Retry.java
+@@ -0,0 +1,24 @@
++package ai.muse.passport;
++import java.util.concurrent.TimeUnit;
++
++/** Repeats a download that failed for a passing reason, within a total time budget. */
++final class Retry {
++    interface Attempt {void run(long remainingMillis) throws Exception;}
++    interface Check {void run() throws InterruptedException;}
++    interface Permanent {}
++    private Retry(){}
++
++    static void run(long budgetMillis,long[] delays,Check check,Attempt attempt) throws Exception {
++        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(budgetMillis);
++        for(int i=0;;i++) {
++            check.run();
++            try{attempt.run(Math.max(1,left(deadline)));return;}
++            catch(Exception e) {
++                check.run();
++                if(e instanceof Permanent || e instanceof InterruptedException || i>=delays.length || left(deadline)<=delays[i])throw e;
++                for(long until=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(delays[i]);System.nanoTime()<until;){check.run();Thread.sleep(20);}
++            }
++        }
++    }
++    private static long left(long deadline){return TimeUnit.NANOSECONDS.toMillis(deadline-System.nanoTime());}
++}
+diff --git a/android/app/src/main/java/ai/muse/passport/SpeechEngine.java b/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
+index d7f6a01..16c41f5 100644
+--- a/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
++++ b/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
+@@ -83,16 +83,28 @@ final class SpeechEngine {
+         }
+         if(voices==null){systemVoice=SystemVoice.UNAVAILABLE;throw new IOException("System voice connection unavailable");}
+         Voice voice=voices.stream().filter(v->"zh".equals(v.getLocale().getLanguage())
+-                && Arrays.asList("CN","TW","SG","").contains(v.getLocale().getCountry()) && !v.isNetworkConnectionRequired()
+-                && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
++                && Arrays.asList("CN","TW","SG","").contains(v.getLocale().getCountry()) && offline(v))
+                 .sorted(Comparator.comparing(v->!"CN".equals(v.getLocale().getCountry()))).findFirst().orElse(null);
++        // Some engines label their Chinese voice differently (cmn, zho). Let the
++        // engine choose, but never a network voice: that would upload the reply.
++        if(voice==null && tts.setLanguage(Locale.SIMPLIFIED_CHINESE)>=TextToSpeech.LANG_AVAILABLE){
++            Voice chosen=tts.getVoice();if(chosen!=null && offline(chosen))voice=chosen;
++        }
+         systemVoice=voice==null?SystemVoice.MISSING:SystemVoice.READY;
+         return voice;
+     }
++    private static boolean offline(Voice v) {
++        return !v.isNetworkConnectionRequired() && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
++    }
+     void request(long id,String text,long limit,Sender sender) {request(id,text,limit,sender,false);}
+-    void request(long id,String text,long limit,Sender sender,boolean follow) {
++    void request(long id,String text,long limit,Sender sender,boolean follow) {request(id,text,limit,sender,follow,null);}
++    void request(long id,String text,long limit,Sender sender,boolean follow,ReplyAudio.Source audio) {
+         stop();Run run=new Run(id,limit,sender);run.follow=follow;current=run;
+-        worker.execute(()->speak(run,text,new SpeechSettings(context)));
++        worker.execute(()->{
++            if(audio!=null && playAudio(run,audio))return;
++            speak(run,text,new SpeechSettings(context));
++            if(audio!=null)status="Muse 语音"+ReplyAudio.result;   // say why, not that the fallback text was read
++        });
+     }
+     void feedback(byte[] bytes) {
+         if(bytes.length!=9 || (bytes[8]&255)>5)return;
+@@ -129,6 +141,31 @@ final class SpeechEngine {
+         void finish() throws Exception {if(count>0){Arrays.fill(pending,count,960,(short)0);packet(run,opus.packet(pending),pendingOrigin);count=0;}Arrays.fill(pending,(short)0);packet(run,opus.packet(pending),run.origin);}
+         public void close(){opus.close();}
+     }
++    /** False if nothing was sent, so the reply text can still be read aloud. */
++    private boolean playAudio(Run run,ReplyAudio.Source audio) {
++        Encoder encoder=null;
++        try {
++            run.check();encoder=new Encoder(run);status="正在播放 Muse 语音";ReplyAudio.result="正在下载或播放";
++            ReplyAudio.play(audio,context.getCacheDir(),encoder::feed,run::check,c->{call=c;if(c!=null && run.cancelled)c.cancel();});
++            encoder.finish();send(run,1,new byte[0]);finished(run);
++            status=run.state==2?"Muse 语音播放完成":run.state==5?"Muse 语音播放失败":"播放已停止";
++            ReplyAudio.result=status;
++        }catch(Exception e){
++            if(run.cancelled || run.state==3 || run.state==5){status="播放已停止";ReplyAudio.result=status;}
++            else {
++                ReplyAudio.result="播放失败："+ReplyAudio.reason(e);
++                if(run.frame==0)return false;
++                status="Muse 语音播放中断";
++                if(current==run)run.sender.send(SpeechWire.packet(run.id,run.frame,4,new byte[0]));
++            }
++        }finally{if(encoder!=null)encoder.close();}
++        if(current==run)current=null;
++        return true;
++    }
++    private void finished(Run run) throws Exception {
++        synchronized(run){long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
++            while(run.state<2){run.check();if(System.nanoTime()>deadline)throw new TimeoutException();run.wait(100);}}
++    }
+     private void speak(Run run,String text,SpeechSettings settings) {
+         try {
+             if(text.isEmpty())throw new IOException("Missing completed reply");
+@@ -154,9 +191,7 @@ final class SpeechEngine {
+                     encoder.finish();
+                 }finally{encoder.close();}
+             }
+-            send(run,1,new byte[0]);
+-            synchronized(run){long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+-                while(run.state<2){run.check();if(System.nanoTime()>deadline)throw new TimeoutException();run.wait(100);}}
++            send(run,1,new byte[0]);finished(run);
+             status=run.state==2?(sentences.isEmpty()?"无可朗读内容，文字仍可阅读":"朗读完成"):
+                 run.state==5?"朗读失败，文字仍可阅读":"朗读已停止";
+         }catch(Exception e){
+diff --git a/android/app/src/main/python/message_shape.py b/android/app/src/main/python/message_shape.py
+new file mode 100644
+index 0000000..131f5a4
+--- /dev/null
++++ b/android/app/src/main/python/message_shape.py
+@@ -0,0 +1,142 @@
++"""Describe Muse events by structure only, to learn how audio is delivered.
++
++Message text, IDs, tokens and full links never leave this module: strings are
++reduced to a length and a kind. Only short values of TYPE_KEYS are kept.
++"""
++import base64
++from collections import OrderedDict
++import json
++import re
++import threading
++from urllib.parse import urlsplit
++
++LIMIT = 40
++TYPE_KEYS = {"type", "kind", "event", "mime", "mime_type", "mimetype", "content_type", "media_type",
++             "format", "codec", "encoding", "modality", "output_modality", "role", "status"}
++# Digits usually mean an ID, so only known names such as mp3 or data_base64 may have them.
++_TYPE = re.compile(r"(?:[a-z][a-z_.+-]{0,30}(?:/[a-z0-9][a-z0-9_.+-]{0,30})?|mp[34]|m4a|m3u8|base64|pcm[a-z0-9_]{0,12}"
++                   r"|(?:opus|aac|wav|mp3)_[0-9]{1,6}(?:_[0-9]{1,6})?)\Z", re.I)
++_KEY = re.compile(r"(?=.{1,40}\Z)(?:[A-Za-z_]|(?<![A-Za-z0-9])(?:mp[34]|m4a|m3u8)(?![A-Za-z0-9])|(?<=[Bb]ase)64|(?<=[Bb])64)+\Z")
++_LINK = re.compile(r"https?://[^\s\"'<>)\]]+", re.I)
++_EXTENSIONS = {"mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "webm", "mp4", "amr", "m3u8",
++               "jpg", "jpeg", "png", "webp", "gif", "pdf", "html"}
++
++
++def _magic(head):
++    for prefix, name in ((b"ID3", "mp3"), (b"OggS", "ogg"), (b"fLaC", "flac"), (b"RIFF", "wav/webp"),
++                         (b"\x1aE\xdf\xa3", "webm"), (b"#!AMR", "amr"), (b"\xff\xd8\xff", "jpeg"), (b"\x89PNG", "png")):
++        if head.startswith(prefix):
++            return name
++    if head[4:8] == b"ftyp":
++        return "mp4/m4a"
++    if len(head) > 1 and head[0] == 0xff and head[1] & 0xe0 == 0xe0:
++        return "aac" if head[1] & 0x06 == 0 else "mp3"
++    return ""
++
++
++def _link(url):
++    try:
++        parts = urlsplit(url)
++        extension = parts.path.rpartition(".")[2].lower()
++        return "%s://…%s%s" % (parts.scheme.lower(), "." + extension if extension in _EXTENSIONS else "(无扩展名)",
++                               " 带参数" if parts.query else "")
++    except ValueError:
++        return "无效链接"
++
++
++def _string(key, value):
++    if key.lower() in TYPE_KEYS and _TYPE.match(value):
++        return value
++    result = "文字(%d)" % len(value)
++    if value.startswith("data:"):
++        mime = value[5:60].split(";")[0].split(",")[0]
++        return "data:%s(%d)" % (mime if _TYPE.match(mime) else "?", len(value))
++    files = re.findall(r"\[file:([a-z]+/[a-z0-9.+-]{1,30})", value)
++    if files:
++        result += " 附件标记[" + ", ".join(files[:4]) + "]"
++    elif re.match(r"/[^\s]+\Z", value):
++        result += " 相对路径"
++    links = _LINK.findall(value)
++    if links:
++        return result + " 链接[" + ", ".join(_link(link) for link in links[:4]) + "]"
++    if len(value) >= 64 and re.match(r"[A-Za-z0-9+/_-]{64}", value):
++        try:
++            magic = _magic(base64.b64decode(value[:64], altchars=b"-_" if re.search("[-_]", value[:64]) else None))
++        except ValueError:
++            magic = ""
++        result = "编码数据(%d%s)" % (len(value), " " + magic if magic else "")
++    return result
++
++
++def shape(value, key="", depth=0):
++    if isinstance(value, dict):
++        if depth >= 7:
++            return "{…}"
++        fields = [(name if _KEY.match(name) else "<键>", name, item) for name, item in list(value.items())[:40]]
++        return "{" + ", ".join("%s: %s" % (label, shape(item, name, depth + 1)) for label, name, item in fields) + "}"
++    if isinstance(value, list):
++        if depth >= 7:
++            return "[…]"
++        return "[%d 项%s]" % (len(value), "".join(" " + shape(item, key, depth + 1) for item in value[:4]))
++    if isinstance(value, str):
++        return _string(key, value)
++    if isinstance(value, bool):
++        return "是/否"
++    return "空" if value is None else "数字"
++
++
++class ShapeLog:
++    def __init__(self):
++        self.lock = threading.Lock()
++        self.entries = OrderedDict()   # shape without lengths -> [count, latest shape]
++
++    def clear(self):
++        with self.lock:
++            self.entries.clear()
++
++    def add(self, item):
++        payload = item.get("payload")
++        # Text deltas are one entry per word; their start and end are enough.
++        if item.get("event") == "delta.text_append" and isinstance(payload, dict) and set(payload) <= {
++                "message_id", "text", "reply_to_message_id"}:
++            return
++        self._add(shape(item))
++
++    def note(self, text):
++        self._add(text)
++
++    def _add(self, text):
++        key = re.sub(r"\(\d+", "(", text)
++        with self.lock:
++            count = self.entries.pop(key, [0])[0] + 1
++            self.entries[key] = [count, text]
++            while len(self.entries) > LIMIT:
++                self.entries.popitem(last=False)
++
++    def report(self):
++        with self.lock:
++            return "\n\n".join("%d. ×%d %s" % (n, count, text)
++                               for n, (count, text) in enumerate(self.entries.values(), 1))
++
++
++LOG = ShapeLog()
++
++
++def report():
++    return LOG.report()
++
++
++def clear():
++    LOG.clear()
++
++
++def line_too_long(size):
++    LOG.note("单条消息超过上限(%d 字节)" % size)
++
++
++def record(item):
++    """Diagnostics must never break the reply path."""
++    try:
++        LOG.add(item)
++    except Exception as error:
++        LOG.note("无法解析的消息：%s" % type(error).__name__)
+diff --git a/android/app/src/main/python/passport_bridge.py b/android/app/src/main/python/passport_bridge.py
+index e3dab48..6266755 100644
+--- a/android/app/src/main/python/passport_bridge.py
++++ b/android/app/src/main/python/passport_bridge.py
+@@ -5,9 +5,15 @@ before the bridge resumes; neither logs nor APKs contain account credentials.
+ """
+ import asyncio
+ import json
++import math
++import os
+ import re
+ import struct
++import sys
+ import threading
++import time
++from urllib.parse import parse_qs, urlsplit
++import message_shape
+ from reply_cache import ReplyCache
+ from audio_codec import AudioUpload, HEAD
+ from musegadget.link_client import LinkSession, DeviceDescription, Outcome
+@@ -23,6 +29,82 @@ class MuseConnectionError(ConnectionError):
+     """Only locally generated, credential-free descriptions may be displayed."""
+ 
+ 
++class RateLimited(MuseConnectionError):
++    def __init__(self, message="", retry_after=0):
++        super().__init__(message)
++        self.retry_after = retry_after
++
++
++class RateLimit:
++    """Muse answered 429. Shared by all bridges: a Bluetooth reconnect makes a
++    new Bridge, which must not start asking again at once. Kept in a file, so
++    restarting the app does not skip the wait either."""
++    FIRST, LONGEST, FORGET = 60, 900, 3600
++
++    def __init__(self, path=None):
++        self.path = path
++        self.until, self.delay = 0, self.FIRST
++        try:
++            with open(path, encoding="utf-8") as file:
++                saved = json.load(file)
++            left = float(saved["until"]) - time.time()
++            if left > -self.FORGET:
++                self.delay = min(self.LONGEST, max(self.FIRST, int(saved["delay"])))
++                # Longer than any wait: the phone's clock was set back meanwhile.
++                self.until = time.monotonic() + min(left, self.LONGEST)
++                if left > self.LONGEST:
++                    self._save()
++        except (OSError, TypeError, ValueError, KeyError):
++            pass    # nothing saved, or unreadable: start fresh
++
++    def _save(self):
++        if self.path:
++            try:
++                with open(self.path, "w", encoding="utf-8") as file:
++                    json.dump({"until": time.time() + self.remaining(), "delay": self.delay}, file)
++            except OSError:
++                pass
++
++    def hit(self, retry_after=0):
++        self.until = time.monotonic() + min(self.LONGEST, max(self.delay, retry_after))
++        self.delay = min(self.LONGEST, self.delay * 2)
++        self._save()
++
++    def clear(self):
++        changed = self.until or self.delay != self.FIRST
++        self.until, self.delay = 0, self.FIRST
++        if changed:
++            self._save()
++
++    def remaining(self):
++        return max(0, self.until - time.monotonic())
++
++
++class Pace:
++    """Spaces out sign-ins to Muse. Shared by all bridges, because an unstable
++    Bluetooth link makes a new Bridge, and a new sign-in, at every reconnect."""
++    FIRST, LONGEST = 2, 30
++
++    def __init__(self):
++        self.clear()
++
++    def clear(self):
++        self.next, self.delay = 0, self.FIRST
++
++    def begin(self):
++        self.next = time.monotonic() + self.delay
++        self.delay = min(self.LONGEST, self.delay * 2)
++
++    def remaining(self):
++        return max(0, self.next - time.monotonic())
++
++
++RATE_LIMIT = RateLimit(os.path.join(os.environ["HOME"], "muse_rate_limit.json")
++                       if hasattr(sys, "getandroidapilevel") and os.environ.get("HOME") else None)
++PACE = Pace()
++STABLE_SECONDS = 60
++
++
+ def connection_failure(stage, error):
+     if isinstance(error, MuseConnectionError):
+         reason = str(error)
+@@ -121,6 +203,8 @@ class Subscription:
+             raise MuseConnectionError("Muse 重置了回复订阅")
+         if frame.kind == "response":
+             if frame.value.status != 200:
++                if frame.value.status == 429:
++                    raise RateLimited()
+                 message = "Muse 拒绝回复订阅 (HTTP %d)" % frame.value.status
+                 if frame.value.status in (401, 403):
+                     raise PermissionError(message)
+@@ -148,6 +232,7 @@ class PhoneSession(LinkSession):
+             print("PassportBridge reply event=%s chars=%d parent_known=%s ack_ids=%d" %
+                   (event, chars, parent_known, aliases)))
+         self.note_request = None
++        self.image = None  # (key, download task) of the latest reply picture
+         self.audio = {}
+ 
+     def _handle(self, message):
+@@ -169,6 +254,15 @@ class PhoneSession(LinkSession):
+     async def _open_control_stream(self):
+         self.bridge.connection_stage = "Muse 设备注册"
+         await super()._open_control_stream()
++        # The upstream session reports every refusal as an ordinary close.
++        decrypt = self._transport.decrypt_frame
++        def checked(data):
++            frame = decrypt(data)
++            if (frame is not None and frame.kind == "response" and frame.stream_id == self._stream_id
++                    and frame.value.status == 429):
++                raise RateLimited()
++            return frame
++        self._transport.decrypt_frame = checked
+ 
+     async def subscribe(self):
+         self.bridge.connection_stage = "Muse 回复订阅"
+@@ -180,22 +274,65 @@ class PhoneSession(LinkSession):
+             for packet in frames.frames:
+                 await self._ws.send(packet)
+ 
++    async def _respond(self, identifier, data):
++        for offset in range(0, max(1, len(data)), 1800):
++            part = data[offset:offset + 1800]
++            await self.bridge.responses.put((RESPONSE, identifier,
++                struct.pack("<hB", 200 if offset == 0 else 0, int(offset + len(part) == len(data))) + part))
++
++    async def _send_image(self, identifier, path):
++        """One chunk of a reply picture. Firmware v8 names the row (id) and pulls
++        off/n slices; v6 and v7 send the URL (u) and take the whole JPEG."""
++        query = {key: values[0] for key, values in parse_qs(urlsplit(path).query).items()}
++        jpeg = None
++        try:
++            url = query.get("u") or self.cache.image_url(int(query["id"]))
++            # Per reply, not per URL: a URL can serve a different picture later.
++            key = ("request", identifier) if "u" in query else ("row", query["id"], url if isinstance(url, str) else len(url or b""))
++            if url:
++                if self.image is None or self.image[0] != key:
++                    self.image = key, asyncio.create_task(asyncio.to_thread(
++                        self.bridge.callbacks.replyImage if isinstance(url, str) else self.bridge.callbacks.replyImageFile, url))
++                download = self.image
++                # Shielded: every chunk of the picture shares this download.
++                jpeg = await asyncio.shield(download[1])
++                if not jpeg and self.image is download:
++                    self.image = None   # let the device's retry download again
++        except Exception as error:
++            self.image = None
++            print("PassportBridge reply image failed: %s" % type(error).__name__)
++        if not jpeg:
++            await self.bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
++            return
++        jpeg = bytes(jpeg)
++        if "n" in query:
++            start = int(query.get("off", 0))
++            jpeg = jpeg[start:start + min(1800, int(query["n"]))]
++        await self._respond(identifier, jpeg)
++
+     async def command(self, kind, identifier, data):
+         if self.registered_at is None:
+             raise ConnectionError("Muse 尚未连接")
+         if kind == OPEN:
+             info = json.loads(data)
+-            if info.get("path", "").split("?")[0] not in ("/chat/history", "/chat/stream", "/passport/reader"):
++            local = info.get("path", "").split("?")[0]
++            if local not in ("/chat/history", "/chat/stream", "/passport/reader", "/passport/image"):
+                 raise ValueError("Unsupported request path")
+-            if info["path"].split("?")[0] in ("/chat/history", "/passport/reader"):
++            if local in ("/chat/history", "/passport/reader", "/passport/image"):
+                 if info["verb"] != "GET":
+-                    raise ValueError("Local cache endpoints require GET")
+-                data = (self.cache.reader_page(info["path"]) if info["path"].split("?")[0] == "/passport/reader"
+-                        else self.cache.page(info["path"]))
+-                for offset in range(0, len(data), 1800):
+-                    part = data[offset:offset + 1800]
+-                    await self.bridge.responses.put((RESPONSE, identifier,
+-                        struct.pack("<hB", 200 if offset == 0 else 0, int(offset + len(part) == len(data))) + part))
++                    raise ValueError("Local endpoints require GET")
++                if local == "/passport/image":
++                    # Downloading takes seconds. Commands are handled one at a time,
++                    # so waiting here would hold up speech, polling and a new note.
++                    task = asyncio.create_task(self._send_image(identifier, info["path"]))
++                    self._tasks.add(task)
++                    task.add_done_callback(self._tasks.discard)
++                    return
++                if local == "/passport/reader":
++                    data = self.cache.reader_page(info["path"])
++                else:
++                    data = self.cache.page(info["path"])
++                await self._respond(identifier, data)
+                 return
+             self.cache.begin()
+             self.note_request = identifier
+@@ -297,7 +434,7 @@ class Bridge:
+     async def _http(self, method, path, auth, body=None):
+         root = (self.credentials.get("api_url_v2") or "https://api.muse.ai").rstrip("/")
+         result = json.loads(await asyncio.to_thread(self.network.http, method, root + path,
+-            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.2"}),
++            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.19"}),
+             compact(body) if body is not None else ""))
+         try:
+             payload = json.loads(result["body"])
+@@ -305,6 +442,8 @@ class Bridge:
+             if result["status"] == 200:
+                 raise MuseConnectionError("Muse API 返回了无效的 JSON 响应") from None
+             payload = {}
++        if result["status"] == 429:
++            raise RateLimited(retry_after=int(result.get("retry_after", 0)))
+         if not isinstance(payload, dict):
+             raise MuseConnectionError("Muse API 返回了无效的响应格式")
+         return result["status"], payload
+@@ -352,19 +491,27 @@ class Bridge:
+         return AndroidSocket(await asyncio.to_thread(self.network.open, url, compact(headers)))
+ 
+     async def _connections(self):
+-        delay = 2
++        failed = False
+         while not self.stopping:
++            if RATE_LIMIT.remaining():
++                self.status("Muse 请求过于频繁（HTTP 429），约 %d 分钟后自动重试，请不要反复重连" % math.ceil(RATE_LIMIT.remaining() / 60))
++                await asyncio.sleep(RATE_LIMIT.remaining())
++            if PACE.remaining():
++                if not failed:      # otherwise keep showing why the last try failed
++                    self.status("正在等待重新连接 Muse…")
++                await asyncio.sleep(PACE.remaining())
++            PACE.begin()
++            session = None
+             try:
+                 self.status("正在通过手机连接 Muse…")
+                 vm = await self._vms()
+                 device = PassportDevice(self.credentials["node_id"], "FoloToy AI Passport",
+                                         self.credentials.get("version", "0.1"), {})
+-                self.session = PhoneSession(self, noise_host=self.credentials.get("noise_host") or "hatch.metaaivm.com",
++                self.session = session = PhoneSession(self, noise_host=self.credentials.get("noise_host") or "hatch.metaaivm.com",
+                     vm_id=vm["vm_id"], vm_auth_token=vm["vm_auth_token"], device=device,
+                     run_command=lambda *_: {"error": {"code": "unsupported", "message": "Remote commands are not supported"}},
+                     connect=self._connect)
+                 outcome = await self.session.run(asyncio.Event())
+-                delay = 2
+                 if outcome == Outcome.UNPAIRED:
+                     raise PermissionError("Muse 已移除此设备，请重新配对")
+                 if outcome == Outcome.FORBIDDEN:
+@@ -379,12 +526,27 @@ class Bridge:
+                 await self.emit(ERROR, 0, str(error).encode())
+                 return
+             except Exception as error:
+-                self.status(connection_failure(self.connection_stage, error))
++                refused = re.search(r"PASSPORT_WS_HTTP_429(?:_RETRY_([0-9]{1,9}))?", str(error))
++                if isinstance(error, RateLimited):
++                    RATE_LIMIT.hit(error.retry_after)
++                elif refused:
++                    RATE_LIMIT.hit(int(refused[1] or 0))
++                else:
++                    self.status(connection_failure(self.connection_stage, error))
+             finally:
+                 self.session = None
++                # Only a session that lasted earns a quick reconnect; one that Muse
++                # ends at once would otherwise be retried every two seconds. Also
++                # runs when Bluetooth drops, which cancels this task.
++                if session and session.registered_at and time.monotonic() - session.registered_at >= STABLE_SECONDS:
++                    PACE.clear()
++                    PACE.begin()
++                    if not RATE_LIMIT.remaining():
++                        RATE_LIMIT.clear()
++            if RATE_LIMIT.remaining():
++                message_shape.LOG.note("HTTP 429：%s，等待 %d 秒" % (self.connection_stage, math.ceil(RATE_LIMIT.remaining())))
++            failed = True
+             await self.emit(ERROR, 0, b"MUSE CONNECTION LOST")
+-            await asyncio.sleep(delay)
+-            delay = min(30, delay * 2)
+ 
+     async def _reader(self):
+         while True:
+@@ -407,7 +569,13 @@ class Bridge:
+                 request = json.loads(data)
+                 cache = self.session.cache if self.session else None
+                 text = cache.speech_text(request.get("note", ""), request.get("message", "")) if cache else None
+-                if hasattr(self.callbacks, "replySpeech"):
++                audio = cache.speech_audio(request.get("note", ""), request.get("message", "")) if text else None
++                message_shape.LOG.note("朗读请求：" + ("播放 Muse 音频" if audio else "朗读文字" if text else "找不到对应的回复"))
++                if audio and hasattr(self.callbacks, "replyAudio"):
++                    link = isinstance(audio, str)
++                    self.callbacks.replyAudio(int(request["session"]), audio if link else None, None if link else audio, text,
++                                              int(request["limit"]), self.connection_epoch, request.get("speech_follow") == "source-v1")
++                elif hasattr(self.callbacks, "replySpeech"):
+                     self.callbacks.replySpeech(int(request["session"]), text or "", int(request["limit"]), self.connection_epoch, request.get("speech_follow") == "source-v1")
+             elif kind in (OPEN, DATA, CANCEL):
+                 try:
+diff --git a/android/app/src/main/python/reply_cache.py b/android/app/src/main/python/reply_cache.py
+index 8c37524..9225c14 100644
+--- a/android/app/src/main/python/reply_cache.py
++++ b/android/app/src/main/python/reply_cache.py
+@@ -1,10 +1,62 @@
+ """Bounded per-connection reply cache from Muse's public NDJSON subscription."""
+ import json
++import re
+ from collections import OrderedDict
+ from urllib.parse import urlsplit, parse_qs
+ 
++import message_shape
++from reply_media import AUDIO, IMAGE, find_media
++
+ 
+ TEXT_LIMIT = 64 * 1024  # full text remains on the phone, not on the ESP32
++CAPTION_PREVIEW = 768   # reply bytes sent to the Passport caption (mirror row)
++AUDIO_ONLY = "[语音消息]"
++IMAGE_ONLY = "[图片]"
++AUDIO_FOUND = "音频：已识别，等待 Passport 读取"
++AUDIO_SERVED = "音频：Passport 已读取这条回复"
++AUDIO_FAILED = "收到一条语音，但播放失败。"
++CAPTION_LIMIT = 1000    # firmware chat-row text is 1024 bytes including NUL
++
++
++def _image_link(text):
++    """First picture URL in a reply: ![alt](url), <img src=...> or a bare link."""
++    for match in re.finditer(r'!\[[^\]]*\]\(\s*<?(https?://[^\s)>\'"]+)', text):
++        return match.group(1)
++    match = re.search(r'<img\b[^>]*?\ssrc=[\'"]?(https?://[^\s\'"<>]+)', text, re.I)
++    if match:
++        return match.group(1)
++    for match in re.finditer(r'https?://[^\s)>\'"]+', text):
++        url = match.group(0)
++        if re.search(r'\.(?:jpe?g|png|webp|gif|bmp)(?:[?#]|$)', url, re.I):
++            return url
++    return None
++
++
++def _row_image(row):
++    if row["event_name"] != "message.assistant" or not row["display_text_ready"]:
++        return None
++    return _image_link(row.get("reader_text", row["display_text"])) or row.get("image_file")
++
++
++def caption_text(text):
++    """Caption bytes for the Passport, keeping the reply's picture link.
++
++    Muse often ends a reply with ![alt](url); the firmware only reads the
++    caption, so a picture link past the preview budget used to be dropped and
++    the Passport never saw it."""
++    raw = text.encode('utf-8')
++    if len(raw) <= CAPTION_PREVIEW:
++        return text
++    cut = raw[:CAPTION_PREVIEW].decode('utf-8', errors='ignore')
++    link = _image_link(text)
++    if not link or link in cut:
++        return cut
++    suffix = "\n![img](%s)" % link
++    size = len(suffix.encode('utf-8'))
++    if size >= CAPTION_LIMIT:
++        return cut  # a cut-off URL is useless; the row's image flag still works
++    head = raw[:min(CAPTION_PREVIEW, CAPTION_LIMIT - size)].decode('utf-8', errors='ignore')
++    return head + suffix
+ 
+ 
+ class ReplyCache:
+@@ -43,6 +95,7 @@ class ReplyCache:
+                 "event_name": event, "reply_to_message_id": parent,
+                 "display_text": "", "display_text_ready": ready}
+         row = self.rows[identifier]
++        writing = not row["display_text_ready"]
+         raw = text.encode('utf-8')
+         truncated = len(raw) > TEXT_LIMIT
+         text = raw[:TEXT_LIMIT].decode('utf-8', errors='ignore')
+@@ -56,14 +109,69 @@ class ReplyCache:
+                    display_text_ready=bool(ready or finished))
+         if ready and event == "message.assistant":
+             row["finished"] = True
++            if writing and any(other.get("served") and other["seq"] > row["seq"] for other in self.rows.values()):
++                # The device is past this row (a sound card overtook the text)
++                # and only reads higher numbers.
++                self.seq += 1
++                row["seq"] = self.seq
++                self.rows.move_to_end(identifier)
+         if parent:
+             row["reply_to_message_id"] = parent
+         while len(self.rows) > 32:
+             self.rows.popitem(last=False)
+ 
++    def _media(self, identifier, payload):
++        """Remember what a reply attaches: its picture, and the sound to play instead of TTS."""
++        row = self.rows.get(identifier)
++        if not row or row["event_name"] != "message.assistant":
++            return
++        for field, kind in (("audio", AUDIO), ("image_file", IMAGE)):
++            found = find_media(kind, payload)
++            if not found:
++                continue
++            if field == "audio":
++                message_shape.LOG.note(AUDIO_FOUND)
++            if isinstance(found, bytes):
++                for other in self.rows.values():    # files are large: keep only the newest
++                    if isinstance(other.get(field), bytes):
++                        other[field] = None
++            # Muse repeats messages, and may sign the same link anew each time.
++            key = (field, found.split("?")[0] if isinstance(found, str) else hash(found))
++            known = row.setdefault("media", {})
++            late = "%s#%d" % (identifier[:66], self.seq + 1)
++            if known.get(key, identifier if not row.get("served") else None) == identifier:
++                row[field] = found
++                known[key] = identifier
++            elif key in known:
++                if known[key] in self.rows:
++                    self.rows[known[key]][field] = found
++            else:
++                known[key] = late
++                # Muse shows its voice bubble below a text the device already
++                # has. The device never rereads a row, so make it a reply of its own.
++                self._row(late, "message.assistant", AUDIO_ONLY if field == "audio" else IMAGE_ONLY, True, row["reply_to_message_id"])
++                self.rows[late][field] = found
++        if row["display_text_ready"] and not row["display_text"] and (row.get("audio") or row.get("image_file")):
++            # The device ignores replies without text.
++            row["display_text"] = row["reader_text"] = AUDIO_ONLY if row.get("audio") else IMAGE_ONLY
++
++    def _card(self, identifier, payload):
++        """Muse sends a voice, song or picture as a card of its own: it has no
++        start or done event, and its message_id may be the user's message."""
++        for field, kind, label in (("audio", AUDIO, AUDIO_ONLY), ("image_file", IMAGE, IMAGE_ONLY)):
++            found = find_media(kind, payload)
++            if found:
++                if field == "audio":
++                    message_shape.LOG.note(AUDIO_FOUND)
++                self._row(identifier, "message.assistant", label, True, "")
++                self.rows[identifier][field] = found
++                return
++
+     def feed(self, data):
+         self.buffer.extend(data)
+-        if len(self.buffer) > 1024 * 1024:
++        # Inline audio makes long lines.
++        if len(self.buffer) > 8 * 1024 * 1024:
++            message_shape.line_too_long(len(self.buffer))
+             raise ValueError("Subscription line limit")
+         while b'\n' in self.buffer:
+             line, _, rest = self.buffer.partition(b'\n')
+@@ -71,6 +179,7 @@ class ReplyCache:
+             if not line.strip():
+                 continue
+             item = json.loads(line)
++            message_shape.record(item)
+             if item.get("type") != "event":
+                 continue
+             payload = item.get("payload") or {}
+@@ -83,11 +192,21 @@ class ReplyCache:
+                 elif isinstance(status, str):
+                     self.agent_busy = bool(status and status not in ("completed", "failed"))
+                 continue
++            if event == "delta.presentation":
++                identifier = payload.get("id") or payload.get("message_id")
++                if identifier and payload.get("role") != "user":
++                    self._card(identifier, payload)
++                continue
+             identifier = payload.get("message_id") or item.get("message_id") or payload.get("id")
+             if not identifier:
+                 continue
+             parent = payload.get("reply_to_message_id") or payload.get("parent_message_id") or ""
+             text = payload.get("display_text") or payload.get("content") or ""
++            if isinstance(text, list):      # typed parts: [{"type": "text", "text": ...}, {"type": "audio", ...}]
++                text = "\n".join(part["text"] for part in text if isinstance(part, dict) and isinstance(part.get("text"), str))
++            elif not isinstance(text, str) or re.match(r"data:[a-z]+/[^,\s]*;base64,|[A-Za-z0-9+/_-]{200}", text, re.I):
++                # An attached file, not words to show or read.
++                text = ""
+             if event in ("message.user", "message.assistant"):
+                 self._row(identifier, event, text, payload.get("display_text_ready") is not False, parent)
+             elif event == "delta.message_start":
+@@ -98,26 +217,52 @@ class ReplyCache:
+             elif event == "delta.message_done":
+                 old = self.rows.get(identifier, {})
+                 self._row(identifier, "message.assistant", text or old.get("reader_text", old.get("display_text", "")), True, parent)
++            elif (event.startswith(("message.", "delta.")) and "user" not in event
++                  and payload.get("role") != "user" and (find_media(AUDIO, payload) or find_media(IMAGE, payload))):
++                # An attachment must not finish a reply that is still being written.
++                ready = self.rows.get(identifier, {}).get("display_text_ready", event.startswith("message."))
++                self._row(identifier, "message.assistant", "" if self.rows.get(identifier, {}).get("display_text") else text, ready, parent)
++            if event.startswith(("message.", "delta.")) and event != "delta.text_append":
++                self._media(identifier, payload)
+             if self.diagnostic and self.note_id and event in ("message.user", "message.assistant", "delta.message_start", "delta.message_done"):
+                 row = self.rows.get(identifier, {})
+                 self.diagnostic(event, len(row.get("display_text", "")), bool(parent in self.note_ids), len(self.note_ids))
+ 
+-    def speech_text(self, note, message):
+-        if not note or note != self.note_id:
+-            return None
++    def _related(self, note):
++        """Assistant messages belonging to `note`, or to the device's turn."""
+         related = set(self.note_ids)
++        if note:
++            related.add(note)
+         for _ in self.rows:
+             for row in self.rows.values():
+                 if row["event_name"] == "message.assistant" and (
+                         not row["reply_to_message_id"] or row["reply_to_message_id"] in related):
+                     related.add(row["message_id"])
++        return related
++
++    def _anchor(self, note):
++        """`note` is the device turn's note, or a cached message (phone mirror)."""
++        return bool(note) and (note == self.note_id or note in self.rows)
++
++    def speech_text(self, note, message):
++        if not self._anchor(note):
++            return None
++        related = self._related(note)
+         row = self.rows.get(message)
+         if message not in related or not row or row["event_name"] != "message.assistant" or not row["display_text_ready"]:
+             return None
+-        return row.get("reader_text", row["display_text"])
++        text = row.get("reader_text", row["display_text"])
++        # A lone "。" has nothing to read, so speech ends normally.
++        return {AUDIO_ONLY: AUDIO_FAILED, IMAGE_ONLY: "。"}.get(text, text)
++
++    def speech_audio(self, note, message):
++        """Call after speech_text() accepted the same message."""
++        return self.rows[message].get("audio")
+ 
+     def page(self, path):
+         query = parse_qs(urlsplit(path).query)
++        # v5 idle watcher: mirror the phone's conversation, not only this turn.
++        mirror = query.get("mirror") == ["1"]
+         if "after_seq" not in query:
+             # Mark the start of this turn, rather than a user event which can
+             # arrive before the upload ACK and the firmware's first poll.
+@@ -127,42 +272,53 @@ class ReplyCache:
+             rows = []
+             # Assistant replies can form chains, and ACK may name both the
+             # uploaded note and the message it replies to (upstream SDK).
+-            related = set(self.note_ids)
+-            for _ in range(len(self.rows)):
+-                for value in self.rows.values():
+-                    if value["event_name"] == "message.assistant" and (not value["reply_to_message_id"] or value["reply_to_message_id"] in related):
+-                        related.add(value["message_id"])
++            related = self._related("")
+             for row in self.rows.values():
+                 own_user = row["event_name"] == "message.user" and row["message_id"] in self.note_ids
+                 parent = row["reply_to_message_id"]
+                 own_reply = row["event_name"] == "message.assistant" and self.note_id and (
+                     parent in self.note_ids or parent in related or not parent)
+-                if row["seq"] > after and (own_user or own_reply):
+-                    visible = {k: v for k, v in row.items() if k not in ("finished", "reader_text", "truncated")}
++                mirrored = mirror and row["event_name"] == "message.assistant" and (
++                    row["display_text_ready"] or row["display_text"])
++                if row["seq"] > after and (own_user or own_reply or mirrored):
++                    visible = {k: v for k, v in row.items() if k not in ("finished", "reader_text", "truncated", "audio", "image_file", "served", "media")}
++                    row["served"] = row["display_text_ready"]
++                    if row["served"] and row.get("audio"):
++                        message_shape.LOG.note(AUDIO_SERVED)
+                     if query.get("caption") == ["1"]:
+-                        visible["display_text"] = visible["display_text"].encode()[:768].decode("utf-8", errors="ignore")
++                        visible["display_text"] = caption_text(visible["display_text"])
++                        # The device names the picture by seq; its URL stays here.
++                        visible["image"] = _row_image(row) is not None
+                     if own_reply:
+                         visible["reply_to_message_id"] = self.note_id
+                     elif own_user:
+                         visible["message_id"] = self.note_id
++                    elif mirrored:
++                        # Self-anchored: the device uses message_id as its note
++                        # for speech and reader requests. The phone's own parent
++                        # row may never have reached this cache.
++                        visible["reply_to_message_id"] = row["message_id"]
+                     rows = [visible]
+                     break
+         return json.dumps({"ok": True, "result": {"chat_events": rows, "agent_busy": self.agent_busy}},
+                           ensure_ascii=False, separators=(",", ":")).encode()
+ 
++    def image_url(self, seq):
++        for row in self.rows.values():
++            if row["seq"] == seq:
++                return _row_image(row)
++        return None
++
+     def reader_page(self, path):
+         """Local BLE reader endpoint. Never forwarded to the Muse VM."""
+         query = parse_qs(urlsplit(path).query)
+-        if query.get("note", [""])[0] != self.note_id or not self.note_id:
++        note = query.get("note", [""])[0]
++        if not self._anchor(note):
+             return b'{"ok":false}'
++        anchor = self.note_ids | {note}
+         cols = max(1, min(12, int(query.get("cols", [12])[0])))
+         lines = max(1, min(7, int(query.get("lines", [6])[0])))
+-        related = set(self.note_ids)
+-        for _ in range(len(self.rows)):
+-            for row in self.rows.values():
+-                if row["event_name"] == "message.assistant" and (
+-                    not row["reply_to_message_id"] or row["reply_to_message_id"] in related):
+-                    related.add(row["message_id"])
++        related = self._related(note)
+         users = []
+         replies = []
+         reply_starts = {}
+@@ -171,7 +327,7 @@ class ReplyCache:
+         ready = True
+         for identifier, row in self.rows.items():
+             text = row.get("reader_text", row["display_text"])
+-            if row["event_name"] == "message.user" and identifier in self.note_ids:
++            if row["event_name"] == "message.user" and identifier in anchor:
+                 text = text.split("\n[file:", 1)[0].strip()
+                 if text and text != "[Voice note]":
+                     users.append(text)
+diff --git a/android/app/src/main/python/reply_media.py b/android/app/src/main/python/reply_media.py
+new file mode 100644
+index 0000000..d047036
+--- /dev/null
++++ b/android/app/src/main/python/reply_media.py
+@@ -0,0 +1,106 @@
++"""Find the picture, voice or audio file attached to a Muse reply.
++
++Muse does not document how it attaches files, so accept the usual shapes: a
++typed attachment, an image_url style field, inline base64, or a link in text.
++"""
++import base64
++import re
++from collections import namedtuple
++from urllib.parse import urlsplit
++
++MIME_KEYS = {"mime", "mime_type", "mimetype", "content_type", "media_type"}
++TYPE_KEYS = {"type", "kind"}
++NAME_KEYS = {"name", "filename", "file_name"}
++TEXT_KEYS = {"display_text", "content", "text", "caption", "transcript"}
++DATA_KEYS = {"data", "base64", "data_base64", "b64", "content", "bytes", "audio", "voice", "audio_data",
++             "audio_base64", "image", "image_data", "image_base64"}
++OTHER_MESSAGE = ("reply_to", "parent", "quote", "user", "request")
++INLINE_LIMIT = 6 * 1024 * 1024
++Kind = namedtuple("Kind", "mime extensions word skip")
++AUDIO = Kind(("audio/", "application/ogg"), {"mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "weba"},
++             re.compile(r"(?:^|_)(?:audio|voice|music|sound)(?:_|$)"), re.compile(r"image|cover|thumb|avatar|icon", re.I))
++IMAGE = Kind(("image/",), {"jpg", "jpeg", "png", "webp", "gif", "bmp"},
++             re.compile(r"(?:^|_)(?:image|photo|picture|img)(?:_|$)"), re.compile(r"thumb|avatar|icon", re.I))
++# Chinese punctuation right after a link is not part of it.
++_LINK = re.compile(r"https?://[^\s<>\"')\]\u2018-\u201d\u2026\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+(?<![.,;:!?*])", re.I)
++# Muse serves its generated files here; messages may leave out the host.
++# Not re.I: the "i" of muse.ai would then match the Turkish dotless i in the range.
++_SITE = "https://muse.ai"
++_SITE_FILE = re.compile(r"(?:^|(?<=[\s(\[<\"'\u0080-\uffff]))/files/[^\s<>\"')\]]+")
++_WHOLE_LINK = re.compile(r"https?://(?:(?!(?<=[^\x00-\x7f])https?://)[^\s<>\"])+", re.I)
++_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{64}")
++
++
++def _named(kind, value):
++    return bool(kind.word.search(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", value).lower().replace("-", "_")))
++
++
++def _extension(value):
++    try:
++        return urlsplit(value).path.rpartition(".")[2].lower()
++    except ValueError:
++        return ""
++
++
++def _decode(value):
++    try:
++        value = re.sub(r"\s+", "", value).replace("-", "+").replace("_", "/")
++        data = base64.b64decode(value + "=" * (-len(value) % 4), validate=True)
++        return data if 0 < len(data) <= INLINE_LIMIT else None
++    except ValueError:
++        return None
++
++
++def _string(kind, key, value, typed):
++    value = _SITE_FILE.sub(lambda match: _SITE + match.group(0), value) if len(value) < 100000 else value
++    if key.lower() in TEXT_KEYS and not (typed and (value[:5].lower() == "data:" or _BASE64.match(value) or _WHOLE_LINK.fullmatch(value.strip()))):
++        for match in _WHOLE_LINK.finditer(value):
++            link = _LINK.match(match.group(0))
++            if link and _extension(link.group(0)) in kind.extensions:
++                return link.group(0)
++            # The file name itself may contain Chinese punctuation.
++            link = re.match(r"[^)\]]+?\.(?:%s)(?![A-Za-z0-9])" % "|".join(kind.extensions), match.group(0), re.I)
++            if link:
++                return link.group(0)
++        return None
++    if value[:5].lower() == "data:":
++        if not value[5:30].lower().startswith(kind.mime):
++            return None
++        head, _, body = value.partition(",")
++        return _decode(body) if head.lower().endswith(";base64") else None
++    link = _WHOLE_LINK.fullmatch(value.strip())
++    if link:
++        return link.group(0) if typed or _extension(link.group(0)) in kind.extensions else None
++    if typed and key.lower() in DATA_KEYS and _BASE64.match(value):
++        return _decode(value)
++    return None
++
++
++def find_media(kind, value, key="", typed=False, depth=0):
++    """An https link (str), the encoded file itself (bytes), or None."""
++    if depth > 7:
++        return None
++    if isinstance(value, str):
++        return _string(kind, key, value, typed)
++    if isinstance(value, list):
++        items = [(key, item) for item in value[:20]]
++    elif isinstance(value, dict):
++        strings = {name.lower(): item for name, item in value.items() if isinstance(item, str)}
++        mime = next((strings[name] for name in MIME_KEYS if name in strings), "")
++        if "/" in mime and not mime.lower().startswith(("application/octet-stream", "multipart/")):
++            typed = mime.lower().startswith(kind.mime)  # a cover image inside "audio" is not audio
++        else:
++            typed = (typed or any(_named(kind, strings.get(name, "")) for name in TYPE_KEYS)
++                     or any(_extension(strings.get(name, "")) in kind.extensions for name in NAME_KEYS))
++        items = [(name, item) for name, item in value.items()
++                 if not name.lower().startswith(OTHER_MESSAGE) and name.lower() not in MIME_KEYS | TYPE_KEYS | NAME_KEYS]
++    else:
++        return None
++    for name, item in items:
++        named = isinstance(value, dict) and _named(kind, name)
++        if isinstance(value, dict) and kind.skip.search(name):
++            continue
++        found = find_media(kind, item, name, typed or named, depth + 1)
++        if found:
++            return found
++    return None
+diff --git a/android/tests/test_backend.py b/android/tests/test_backend.py
+index 1561733..ebb2ec6 100644
+--- a/android/tests/test_backend.py
++++ b/android/tests/test_backend.py
+@@ -1,12 +1,15 @@
++import asyncio
+ import base64
+ import json
+ import queue
++from pathlib import Path
+ import struct
++import tempfile
+ import threading
+ import time
+ import unittest
+ from passport_bridge import (Bridge, CREDENTIALS, READY, OPEN, DATA, CANCEL, RESPONSE, TOKENS,
+-                             ERROR, connection_failure, MuseConnectionError)
++                             ERROR, PACE, RATE_LIMIT, RateLimit, connection_failure, MuseConnectionError)
+ from musegadget.link_client import MessageDecoder, encode_message
+ from musegadget.noise.noise_xx import NoiseXXResponder
+ from musegadget.noise.framing import NoiseFrameDecoder, encode_noise_frames
+@@ -153,6 +156,10 @@ class Callbacks:
+ 
+ 
+ class BackendTest(unittest.TestCase):
++    def setUp(self):
++        PACE.clear()
++        self.addCleanup(PACE.clear)
++
+     def start(self, expired=False):
+         callbacks, network = Callbacks(), Network(expired)
+         bridge = Bridge(callbacks, network)
+@@ -216,6 +223,99 @@ class BackendTest(unittest.TestCase):
+         self.assertTrue(net.refreshed)
+         self.assertEqual(bridge.credentials['refresh_token'], 'new-refresh')
+ 
++    def test_picture_is_pulled_in_chunks_without_blocking_other_requests(self):
++        bridge, cb, net = self.start()
++        release, downloads = threading.Event(), []
++        jpeg = bytes(range(256)) * 12   # exactly two 1536-byte chunks
++        def download(url):
++            downloads.append(url)
++            release.wait(5)
++            return jpeg
++        cb.replyImage = download
++        cb.replySpeech = lambda *args: cb.messages.put((13, 0, args[1]))
++        url = 'https://cdn.example/p.webp?sig=' + 'a' * 900
++        event = {"type": "event", "event": "message.assistant", "payload": {"message_id": "pic",
++                 "display_text": "看图 ![x](%s)" % url}}
++        bridge.loop.call_soon_threadsafe(bridge.session.cache.feed, json.dumps(event).encode() + b'\n')
++        def get(identifier, path):
++            bridge.feed(OPEN, identifier, json.dumps({"verb": "GET", "path": path, "end": True}).encode())
++        get(2, '/chat/history?limit=1&after_seq=0&caption=1&mirror=1')
++        row = json.loads(cb.wait(RESPONSE, 2)[3:])['result']['chat_events'][0]
++        self.assertIs(row['image'], True)
++        path = '/passport/image?id=%d&off=%%d&n=1536' % row['seq']
++        get(3, path % 0)
++        # The download hangs: polling and speech must still be served.
++        get(4, '/chat/history?limit=1&after_seq=9')
++        cb.wait(RESPONSE, 4)
++        bridge.feed(13, 0, json.dumps({"session": 1, "limit": 8, "note": "pic", "message": "pic"}).encode())
++        self.assertIn('看图', cb.wait(13))
++        release.set()
++        self.assertEqual(cb.wait(RESPONSE, 3), struct.pack('<hB', 200, 1) + jpeg[:1536])
++        for identifier, offset, expected in ((5, 1536, jpeg[1536:]), (6, 3072, b'')):
++            get(identifier, path % offset)
++            self.assertEqual(cb.wait(RESPONSE, identifier), struct.pack('<hB', 200, 1) + expected)
++        self.assertEqual(downloads, [url])
++        get(7, '/passport/image?id=99&off=0&n=1536')
++        self.assertEqual(cb.wait(RESPONSE, 7), struct.pack('<hB', 404, 1))
++
++    def test_inline_picture_is_converted(self):
++        bridge, cb, net = self.start()
++        cb.replyImageFile = lambda file: b'jpeg' + file[:2]
++        event = {"type": "event", "event": "message.assistant", "payload": {"message_id": "p", "display_text": "图",
++                 "image": {"data": base64.b64encode(b'PN' + bytes(99)).decode()}}}
++        bridge.loop.call_soon_threadsafe(bridge.session.cache.feed, json.dumps(event).encode() + b'\n')
++        bridge.feed(OPEN, 2, json.dumps({"verb": "GET", "path": "/passport/image?id=1&off=0&n=1536", "end": True}).encode())
++        self.assertEqual(cb.wait(RESPONSE, 2)[3:], b'jpegPN')
++
++    def test_reply_audio_replaces_speech(self):
++        bridge, cb, net = self.start()
++        cb.replySpeech = lambda *args: cb.messages.put((13, 0, ("text",) + args))
++        cb.replyAudio = lambda *args: cb.messages.put((13, 0, ("audio",) + args))
++        for payload in ({"message_id": "a", "display_text": "你好", "audio_url": "https://x/a"},
++                        {"message_id": "b", "audio": {"data": base64.b64encode(bytes(99)).decode()}},
++                        {"message_id": "c", "display_text": "只有文字"}):
++            event = {"type": "event", "event": "message.assistant", "payload": payload}
++            bridge.loop.call_soon_threadsafe(bridge.session.cache.feed, json.dumps(event).encode() + b'\n')
++        results = []
++        for session, message in enumerate("abc", 1):
++            bridge.feed(13, 0, json.dumps({"session": session, "limit": 8, "note": message, "message": message}).encode())
++            results.append(cb.wait(13))
++        self.assertEqual(results[0], ("audio", 1, "https://x/a", None, "你好", 8, 0, False))
++        self.assertEqual(results[1][:4], ("audio", 2, None, bytes(99)))
++        self.assertEqual(results[2][:3], ("text", 3, "只有文字"))
++
++    def test_new_reply_downloads_a_reused_url_again(self):
++        bridge, cb, net = self.start()
++        pictures = [b'first', b'second']
++        cb.replyImage = lambda url: pictures.pop(0)
++        for message in ('one', 'two'):
++            event = {"type": "event", "event": "message.assistant", "payload": {"message_id": message,
++                     "display_text": "![x](https://cdn.example/latest.jpg)"}}
++            bridge.loop.call_soon_threadsafe(bridge.session.cache.feed, json.dumps(event).encode() + b'\n')
++        def get(identifier, path):
++            bridge.feed(OPEN, identifier, json.dumps({"verb": "GET", "path": path, "end": True}).encode())
++            return cb.wait(RESPONSE, identifier)[3:]
++        seqs, after = [], 0
++        for identifier in (2, 3):
++            row = json.loads(get(identifier, '/chat/history?limit=1&after_seq=%d&caption=1&mirror=1' % after))
++            after = row['result']['chat_events'][0]['seq']
++            seqs.append(after)
++        self.assertEqual([get(4 + i, '/passport/image?id=%d&off=0&n=1536' % seq) for i, seq in enumerate(seqs)],
++                         [b'first', b'second'])
++
++    def test_failed_picture_download_is_retried(self):
++        bridge, cb, net = self.start()
++        answers = [None, OSError("offline"), b'jpeg']
++        def download(url):
++            answer = answers.pop(0)
++            if isinstance(answer, Exception):
++                raise answer
++            return answer
++        cb.replyImage = download
++        for identifier, expected in ((2, (404, b'')), (3, (404, b'')), (4, (200, b'jpeg'))):
++            bridge.feed(OPEN, identifier, b'{"verb":"GET","path":"/passport/image?u=https%3A%2F%2Fx%2Fa.jpg","end":true}')
++            self.assertEqual(cb.wait(RESPONSE, identifier), struct.pack('<hB', expected[0], 1) + expected[1])
++
+     def test_disallowed_path_fails_closed(self):
+         bridge, cb, net = self.start()
+         bridge.feed(OPEN, 9, b'{"verb":"GET","path":"/private/unsupported","end":true}')
+@@ -239,6 +339,100 @@ class BackendTest(unittest.TestCase):
+         self.assertIn("HTTP 503", status)
+         self.assertNotIn("检查手机网络", status)
+ 
++    def test_rate_limit_waits_and_survives_a_bluetooth_reconnect(self):
++        self.addCleanup(RATE_LIMIT.clear)
++        network, calls = Network(), []
++        def http(*_):
++            calls.append(1)
++            return json.dumps({"status": 429, "retry_after": 200, "body": "slow down"})
++        network.http = http
++        self.failed_connection(network)
++        self.assertGreater(RATE_LIMIT.remaining(), 190)
++        callbacks = Callbacks()
++        bridge = Bridge(callbacks, network)
++        callbacks.bridge = bridge
++        self.addCleanup(self.stop, bridge)
++        bridge.feed(CREDENTIALS, 0, b'{"access_token":"test-access","node_id":"test-node"}')
++        time.sleep(.5)
++        self.assertEqual(len(calls), 1)
++        self.assertIn("429", callbacks.status[-1])
++        self.assertIn("4 分钟", callbacks.status[-1])
++        RATE_LIMIT.clear()
++        waits = []
++        for _ in range(6):
++            RATE_LIMIT.hit()
++            waits.append(round(RATE_LIMIT.remaining()))
++        self.assertEqual(waits, [60, 120, 240, 480, 900, 900])
++
++    def test_rate_limit_survives_an_app_restart(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path = str(Path(directory) / "limit.json")
++            RateLimit(path).hit(300)
++            again = RateLimit(path)
++            self.assertTrue(290 < again.remaining() <= 300)
++            self.assertEqual(again.delay, 120)
++            again.clear()
++            self.assertEqual(RateLimit(path).remaining(), 0)
++            for saved in ('', '{}', 'null', '{"until": 0, "delay": 900}'):
++                Path(path).write_text(saved)
++                fresh = RateLimit(path)
++                self.assertEqual((fresh.remaining(), fresh.delay), (0, 60), saved)
++
++    def test_rate_limit_survives_the_clock_being_set_back(self):
++        with tempfile.TemporaryDirectory() as directory:
++            path = str(Path(directory) / "limit.json")
++            Path(path).write_text(json.dumps({"until": time.time() + 7200, "delay": 120}))
++            self.assertTrue(890 < RateLimit(path).remaining() <= 900)
++            self.assertLessEqual(json.loads(Path(path).read_text())["until"], time.time() + 900)
++
++    def test_slow_sign_in_is_not_a_stable_session(self):
++        async def drop(task):
++            task.cancel()
++            await asyncio.wait({task})
++
++        for connected, delay in ((5, 16), (61, 4)):
++            bridge, _, _ = self.start()
++            PACE.clear()
++            PACE.delay = 16
++            bridge.session.registered_at = time.monotonic() - connected
++            asyncio.run_coroutine_threadsafe(drop(bridge.connection_task), bridge.loop).result(3)
++            self.assertEqual(PACE.delay, delay)
++
++    def test_bluetooth_reconnects_do_not_sign_in_at_once(self):
++        network, calls = Network(), []
++        http = network.http
++        network.http = lambda *args: (calls.append(1), http(*args))[1]
++        for expected in (1, 1):
++            callbacks = Callbacks()
++            bridge = Bridge(callbacks, network)
++            callbacks.bridge = bridge
++            bridge.feed(CREDENTIALS, 0, b'{"access_token":"test-access","node_id":"test-node"}')
++            time.sleep(.5)
++            self.stop(bridge)
++            self.assertEqual(len(calls), expected)
++        self.assertEqual(callbacks.status[-1], "正在等待重新连接 Muse…")
++
++    def test_websocket_rate_limit(self):
++        self.addCleanup(RATE_LIMIT.clear)
++        network = Network()
++        def refuse(*_):
++            raise OSError("PASSPORT_WS_HTTP_429_RETRY_300")
++        network.open = refuse
++        self.failed_connection(network)
++        self.assertGreater(RATE_LIMIT.remaining(), 290)
++
++    def test_control_stream_rate_limit(self):
++        self.addCleanup(RATE_LIMIT.clear)
++        network = Network()
++        reply = network.channel.reply
++        def refuse(frame):
++            if frame.kind == "response":
++                frame = ServiceFrame.response(frame.stream_id, ApplicationResponse(status=429, end_body=True))
++            reply(frame)
++        network.channel.reply = refuse
++        self.failed_connection(network)
++        self.assertGreater(RATE_LIMIT.remaining(), 50)
++
+     def test_empty_vm_list_reports_account_state(self):
+         network = Network()
+         network.http = lambda *_: json.dumps({"status": 200, "body": '{"vm_list":[]}'})
+diff --git a/android/tests/test_download_failure.py b/android/tests/test_download_failure.py
+new file mode 100644
+index 0000000..14f1678
+--- /dev/null
++++ b/android/tests/test_download_failure.py
+@@ -0,0 +1,42 @@
++"""Run the real download failure descriptions."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++from test_empty_speech import JAVAC, ROOT
++
++HARNESS = r'''
++package ai.muse.passport;
++import java.io.*;
++import java.net.*;
++import java.security.cert.*;
++import javax.net.ssl.*;
++class FailureHarness {
++    static Exception tls(Throwable cause){Exception e=new SSLHandshakeException("https://secret/?token=x");if(cause!=null)e.initCause(cause);return e;}
++    static void check(Exception e,String part){
++        String text=DownloadFailure.describe(e);
++        if(!text.contains(part) || text.contains("secret"))throw new AssertionError(text);
++    }
++    public static void main(String[] args) {
++        check(tls(null),"加密连接被中断");
++        check(tls(new SocketException("Connection reset")),"加密连接被中断");
++        check(tls(new CertificateException("secret")),"证书不受信任");
++        check(new UnknownHostException("secret"),"域名解析失败");
++        check(new SocketTimeoutException("secret"),"超时");
++        check(new ConnectException("secret"),"无法连接");
++        check(new IOException("secret"),"IOException");
++        if(!DownloadFailure.site("muse.ai").equals("（muse.ai）") || !DownloadFailure.site("notmuse.ai").isEmpty())throw new AssertionError();
++    }
++}
++'''
++
++
++@unittest.skipUnless(JAVAC, 'Java toolchain unavailable')
++class DownloadFailureTest(unittest.TestCase):
++    def test_describes_the_cause_without_the_link(self):
++        with tempfile.TemporaryDirectory() as directory:
++            java = Path(directory) / 'FailureHarness.java'
++            java.write_text(HARNESS, encoding='utf-8')
++            subprocess.run([JAVAC, '-encoding', 'UTF-8', '-d', directory, str(java), str(ROOT / 'android/app/src/main/java/ai/muse/passport/DownloadFailure.java')], check=True)
++            subprocess.run([str(Path(JAVAC).with_name('java')), '-cp', directory, 'ai.muse.passport.FailureHarness'], check=True)
+diff --git a/android/tests/test_empty_speech.py b/android/tests/test_empty_speech.py
+index ec8a8ee..8f7118a 100644
+--- a/android/tests/test_empty_speech.py
++++ b/android/tests/test_empty_speech.py
+@@ -27,6 +27,20 @@ class EmptySpeechHarness {
+     static int encoded, synthesized;
+     volatile Run current;
+     interface Sender {boolean send(byte[] body);}
++    static class Context {File getCacheDir(){return null;}}
++    static class Call {void cancel(){}}
++    Context context=new Context();Call call;
++    static class ReplyAudio {
++        static String result;static int samples;static Exception failure;
++        static class Source {}
++        interface Sink {void accept(short[] samples) throws Exception;}
++        interface Check {void run() throws InterruptedException;}
++        interface CallHolder {void set(Call call);}
++        static String reason(Exception e){return e.getMessage();}
++        static void play(Source source,File dir,Sink sink,Check check,CallHolder calls) throws Exception {
++            sink.accept(new short[samples]);check.run();if(failure!=null)throw failure;
++        }
++    }
+     static class SpeechSettings {boolean cloud;boolean useCloud(){return cloud;}}
+     static class OpusEncoder {
+         OpusEncoder(){encoded++;}
+@@ -73,6 +87,23 @@ class EmptySpeechHarness {
+         engine.speak(engine.current,"正文。",new SpeechSettings());
+         require(encoded==1 && synthesized==1 && writes.size()==3 && writes.get(0)[8]==0 && writes.get(1)[8]==0 && writes.get(2)[8]==1);
+         require(status.equals("朗读完成"));
++        // A reply's own audio: played as is, never followed by TTS.
++        writes.clear();ReplyAudio.samples=960*2;
++        engine.current=new Run(7,8,body->{writes.add(body);if(body[8]==1)engine.current.feedback(0,2);return true;});
++        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && engine.current==null);
++        require(writes.size()==4 && writes.get(2)[8]==0 && writes.get(3)[8]==1 && status.equals("Muse 语音播放完成"));
++        // Nothing sent yet: the caller reads the text in the same session.
++        writes.clear();ReplyAudio.samples=100;ReplyAudio.failure=new IOException("HTTP 403");
++        engine.current=new Run(7,8,body->{writes.add(body);if(body[8]==1)engine.current.feedback(0,2);return true;});
++        require(!engine.playAudio(engine.current,new ReplyAudio.Source()) && writes.isEmpty() && engine.current!=null);
++        require(ReplyAudio.result.equals("播放失败：HTTP 403"));
++        engine.speak(engine.current,"正文。",new SpeechSettings());require(status.equals("朗读完成") && writes.get(0)[8]==0);
++        // Broken after it started: end the session instead of starting over.
++        writes.clear();ReplyAudio.samples=960;engine.current=new Run(7,8,body->{writes.add(body);return true;});
++        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && writes.get(1)[8]==4 && engine.current==null);
++        // Stopped by the user: silence, no text.
++        writes.clear();ReplyAudio.samples=0;engine.current=new Run(7,8,body->{writes.add(body);return true;});engine.current.cancelled=true;
++        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && writes.isEmpty());
+         // PCM from two sentences shares a frame; its first sample owns the origin.
+         writes.clear();engine.current=new Run(8,8,body->{writes.add(body);return true;});engine.current.follow=true;
+         var encoder=engine.new Encoder(engine.current);
+diff --git a/android/tests/test_firmware_reply.py b/android/tests/test_firmware_reply.py
+index 83057a7..79e43a9 100644
+--- a/android/tests/test_firmware_reply.py
++++ b/android/tests/test_firmware_reply.py
+@@ -14,8 +14,8 @@ class FirmwareReplyTest(unittest.TestCase):
+         cache=ReplyCache();cache.begin();cache.note('voice-note')
+         cache.feed(json.dumps({'type':'event','event':'delta.message_done','payload':{
+             'message_id':'assistant-msg','reply_to_message_id':'assistant-msg',
+-            'display_text':'你好，已经收到你的消息。'}},ensure_ascii=False).encode()+b'\n')
+-        page=cache.page('/chat/history?after_seq=1')
++            'display_text':'你好，已经收到你的消息。![图](https://x/cat.png)'}},ensure_ascii=False).encode()+b'\n')
++        page=cache.page('/chat/history?after_seq=1&caption=1')
+         source=(ROOT/'esp32/components/muse/muse_chat_link.c').read_text()
+         row=source[source.index('typedef struct {',source.index('/* The one row')):source.index('enum { RX_NOTE')]
+         parser=source[source.index('typedef struct {',source.index('/* ---- History pages')):source.index('/* A page in one frame')]
+@@ -31,6 +31,7 @@ int main(void) {
+  if(!parse_page(input,n,&r))return 1;
+  if(!r.found || !r.ready || strcmp(r.event,"message.assistant"))return 2;
+  if(strcmp(r.reply_to,"voice-note"))return 3;
++ if(!r.image)return 4;
+  fwrite(r.text,1,strlen(r.text),stdout);return 0;
+ }
+ '''
+@@ -40,4 +41,4 @@ int main(void) {
+             self.assertEqual(result.returncode,0,result.stderr)
+             result=subprocess.run([str(binary)],input=page,capture_output=True)
+             self.assertEqual(result.returncode,0,result.stderr)
+-            self.assertEqual(result.stdout.decode(),'你好，已经收到你的消息。')
++            self.assertTrue(result.stdout.decode().startswith('你好，已经收到你的消息。'))
+diff --git a/android/tests/test_message_shape.py b/android/tests/test_message_shape.py
+new file mode 100644
+index 0000000..fd76bd3
+--- /dev/null
++++ b/android/tests/test_message_shape.py
+@@ -0,0 +1,55 @@
++import base64
++import json
++import unittest
++import message_shape
++from message_shape import ShapeLog, shape
++from reply_cache import ReplyCache
++
++
++class MessageShapeTest(unittest.TestCase):
++    def setUp(self):
++        message_shape.clear()
++
++    def test_audio_fields_visible_and_content_hidden(self):
++        secret = 'SECRETsecret'
++        item = {"type": "event", "event": "message.assistant", "payload": {
++            "message_id": secret, "display_text": "私密内容 https://cdn.example/%s/a.mp3?sig=%s" % (secret, secret),
++            "status": secret + "1", secret + "-9": 5, "caption": "data:私密,abc",
++            "attachments": [{"type": "audio", "mime_type": "audio/mpeg", "url": "https://%s.example/x?t=1" % secret,
++                             "filename": secret + ".mp3", "data_base64": base64.b64encode(b'ID3' + bytes(200)).decode()}]}}
++        text = shape(item)
++        for visible in ("message.assistant", "attachments: [1 项", "mime_type: audio/mpeg", "https://….mp3 带参数",
++                        "https://…(无扩展名) 带参数", "data_base64: 编码数据(272 mp3)", "<键>: 数字"):
++            self.assertIn(visible, text)
++        for hidden in (secret, secret.lower(), "私密", "example", "sig="):
++            self.assertNotIn(hidden, text)
++
++    def test_audio_names_with_digits_stay_readable(self):
++        for key in ("data_base64", "audioBase64", "audio_b64", "mp3", "mp3_url", "m4a_url"):
++            self.assertIn(key + ": ", shape({key: "x"}))
++        for value in ("mp3", "mp4", "m4a", "pcm16", "pcm_s16le", "opus_48000", "mp3_44100_128", "audio/mp3"):
++            self.assertIn("format: " + value, shape({"format": value}))
++        for identifier in ("msg_9f3a21", "a1b2c3", "user123", "f47ac10b"):
++            self.assertNotIn(identifier, shape({identifier: 1, "type": identifier}))
++
++    def test_repeats_are_counted_and_log_is_bounded(self):
++        log = ShapeLog()
++        for text in ("a", "bb"):
++            log.add({"event": "message.assistant", "payload": {"display_text": text}})
++        self.assertIn("×2", log.report())
++        self.assertIn("文字(2)", log.report())
++        for n in range(100):
++            log.add({"payload": {"x" * (n % 30 + 1) + "y" * (n // 30): 1}})
++        self.assertEqual(len(log.entries), message_shape.LIMIT)
++
++    def test_cache_records_events_it_ignores_and_survives_large_inline_audio(self):
++        c = ReplyCache()
++        audio = base64.b64encode(b'OggS' + bytes(1500000)).decode()
++        line = json.dumps({"type": "event", "event": "message.audio", "payload": {"audio": audio}}).encode() + b'\n'
++        for offset in range(0, len(line), 65536):
++            c.feed(line[offset:offset + 65536])
++        self.assertIn("message.audio", message_shape.report())
++        self.assertIn(" ogg)", message_shape.report())
++        with self.assertRaises(ValueError):
++            c.feed(bytes(9 * 1024 * 1024))
++        self.assertIn("超过上限", message_shape.report())
+diff --git a/android/tests/test_reply_cache.py b/android/tests/test_reply_cache.py
+index 9a0c093..baba296 100644
+--- a/android/tests/test_reply_cache.py
++++ b/android/tests/test_reply_cache.py
+@@ -38,7 +38,70 @@ class ReplyCacheTest(unittest.TestCase):
+         self.assertEqual(len(c.rows), 32)
+         self.assertLessEqual(max(len(r['display_text']) for r in c.rows.values()), 8000)
+         with self.assertRaises(ValueError):
+-            c.feed(b'x'*(1024*1024+1))
++            c.feed(b'x'*(8*1024*1024+1))
++
++
++class MirrorTest(unittest.TestCase):
++    """v5: the device idle watcher mirrors the phone's conversation."""
++
++    def test_legacy_filter_kept_without_mirror_flag(self):
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('message.user',message_id='phone-user',display_text='手机发的'))
++        c.feed(event('message.assistant',message_id='phone-reply',reply_to_message_id='phone-user',display_text='手机回复'))
++        self.assertEqual(json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'],[])
++
++    def test_mirror_serves_phone_reply_and_anchors(self):
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('message.user',message_id='phone-user',display_text='手机发的'))
++        c.feed(event('message.assistant',message_id='phone-reply',reply_to_message_id='phone-user',display_text='小猫来了 ![cat](https://x/cat.jpg)'))
++        rows=json.loads(c.page('/chat/history?after_seq=1&caption=1&mirror=1'))['result']['chat_events']
++        self.assertEqual(len(rows),1)
++        self.assertEqual(rows[0]['message_id'],'phone-reply')
++        # Always self-anchored so TTS works even if the phone's user row never reached the cache.
++        self.assertEqual(rows[0]['reply_to_message_id'],'phone-reply')
++        self.assertTrue(rows[0]['display_text_ready'])
++        self.assertIn('cat.jpg',rows[0]['display_text'])
++        # The device asks speech with note = reply_to (its own message id) and the reader with the same anchor.
++        self.assertIn('小猫来了',c.speech_text('phone-reply','phone-reply'))
++        page=json.loads(c.reader_page('/passport/reader?note=phone-reply&page=0&cols=12&lines=6'))
++        self.assertTrue(page['ok'])
++        self.assertIn('小猫来了',page['text'])
++        # offset lookup from speech follow uses message + offset
++        off=json.loads(c.reader_page('/passport/reader?note=phone-reply&page=0&cols=12&lines=6&message=phone-reply&offset=0'))
++        self.assertTrue(off['ok'])
++        self.assertIn('小猫来了',off['text'])
++        # An unknown parent row must not break the anchor.
++        d=ReplyCache();d.feed(event('message.assistant',message_id='r9',reply_to_message_id='lost-user',display_text='仍然可读'))
++        row=json.loads(d.page('/chat/history?after_seq=0&mirror=1'))['result']['chat_events'][0]
++        self.assertEqual(row['reply_to_message_id'],'r9')
++        self.assertEqual(d.speech_text('r9','r9'),'仍然可读')
++
++    def test_mirror_waits_for_streamed_text_then_serves(self):
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('delta.text_append',message_id='r',text='小猫',parent_message_id='u'))
++        rows=json.loads(c.page('/chat/history?after_seq=1&mirror=1'))['result']['chat_events']
++        self.assertEqual(rows[0]['message_id'],'r')
++        self.assertFalse(rows[0]['display_text_ready'])
++        c.feed(event('delta.message_done',message_id='r',parent_message_id='u',display_text='小猫来了'))
++        rows=json.loads(c.page('/chat/history?after_seq=1&mirror=1'))['result']['chat_events']
++        self.assertTrue(rows[0]['display_text_ready'])
++        self.assertEqual(rows[0]['display_text'],'小猫来了')
++
++    def test_mirror_orphan_reply_works_with_and_without_device_note(self):
++        # With a device note the legacy own-reply rewrite anchors it to that note.
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('message.assistant',message_id='orphan',reply_to_message_id='orphan',display_text='孤儿的回复'))
++        row=json.loads(c.page('/chat/history?after_seq=1&mirror=1'))['result']['chat_events'][0]
++        self.assertEqual(row['reply_to_message_id'],'note')
++        self.assertEqual(c.speech_text('note','orphan'),'孤儿的回复')
++        self.assertTrue(json.loads(c.reader_page('/passport/reader?note=note&page=0'))['ok'])
++        # On a fresh bridge (no device turn yet) it anchors to its own message id.
++        f=ReplyCache()
++        f.feed(event('message.assistant',message_id='orphan2',reply_to_message_id='orphan2',display_text='孤儿二号'))
++        row=json.loads(f.page('/chat/history?after_seq=0&mirror=1'))['result']['chat_events'][0]
++        self.assertEqual(row['reply_to_message_id'],'orphan2')
++        self.assertEqual(f.speech_text('orphan2','orphan2'),'孤儿二号')
++        self.assertTrue(json.loads(f.reader_page('/passport/reader?note=orphan2&page=0'))['ok'])
+ 
+ 
+ if __name__ == '__main__':
+@@ -112,3 +175,57 @@ class AgentBusyTest(unittest.TestCase):
+         cache.feed(event('task.status',status='running'));self.assertTrue(busy())
+         cache.feed(event('task.status',status='failed'));self.assertFalse(busy())
+         cache.feed(event('task.status',status='running'));cache.begin();self.assertFalse(busy())
++
++
++class CaptionPictureTest(unittest.TestCase):
++    """The firmware finds reply pictures only inside the caption text."""
++
++    def test_long_reply_keeps_picture_link_inside_caption(self):
++        c=ReplyCache();c.begin();c.note('note')
++        text='长回复文本'*450+'\n![猫](https://cdn.example/cat.jpg)'
++        c.feed(event('message.assistant',message_id='long',reply_to_message_id='note',display_text=text))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertIn('https://cdn.example/cat.jpg',row['display_text'])
++        self.assertLessEqual(len(row['display_text'].encode('utf-8')),1000)
++        self.assertTrue(row['display_text'].startswith('长回复文本'))
++
++    def test_short_reply_untouched(self):
++        c=ReplyCache();c.begin();c.note('note')
++        text='看这张 ![猫](https://x/cat.jpg)'
++        c.feed(event('message.assistant',message_id='s',reply_to_message_id='note',display_text=text))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertEqual(row['display_text'],text)
++
++    def test_link_already_in_preview_not_duplicated(self):
++        c=ReplyCache();c.begin();c.note('note')
++        text='![猫](https://x/cat.jpg) '+'尾巴'*500
++        c.feed(event('message.assistant',message_id='t',reply_to_message_id='note',display_text=text))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertEqual(row['display_text'].count('cat.jpg'),1)
++
++    def test_img_tag_and_bare_link_also_preserved(self):
++        from reply_cache import caption_text
++        long='正文'*600
++        self.assertIn('![img](https://x/a.webp)',caption_text(long+'<img src="https://x/a.webp">'))
++        self.assertIn('https://x/b.png',caption_text(long+' https://x/b.png'))
++        self.assertNotIn('https://x/noimage',caption_text(long+' https://x/noimage'))
++
++    def test_img_tag_uses_src_not_data_src(self):
++        from reply_cache import _image_link
++        for tag in ('<img src="https://x/a.png" data-src="https://x/b.png">',
++                    '<img data-src="https://x/b.png" alt="x" src="https://x/a.png">'):
++            self.assertEqual(_image_link(tag),'https://x/a.png')
++
++    def test_row_flags_picture_and_resolves_long_url_by_seq(self):
++        c=ReplyCache();c.begin();c.note('note')
++        url='https://cdn.example/p.webp?sig='+'a'*1500
++        c.feed(event('message.assistant',message_id='l',reply_to_message_id='note',display_text='看图 ![x]('+url+')'))
++        c.feed(event('message.assistant',message_id='p',reply_to_message_id='note',display_text='没有图'))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertIs(row['image'],True)
++        self.assertEqual(c.image_url(row['seq']),url)
++        self.assertTrue(row['display_text'].startswith('看图'))
++        row=json.loads(c.page('/chat/history?after_seq=%d&caption=1' % row['seq']))['result']['chat_events'][0]
++        self.assertIs(row['image'],False)
++        self.assertIsNone(c.image_url(row['seq']))
++        self.assertIsNone(c.image_url(99))
+diff --git a/android/tests/test_reply_media.py b/android/tests/test_reply_media.py
+new file mode 100644
+index 0000000..c5057b2
+--- /dev/null
++++ b/android/tests/test_reply_media.py
+@@ -0,0 +1,263 @@
++import base64
++import json
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++from reply_media import AUDIO, IMAGE, find_media
++import message_shape
++from reply_cache import AUDIO_FAILED, AUDIO_FOUND, AUDIO_ONLY, AUDIO_SERVED, ReplyCache
++from test_empty_speech import JAVAC, ROOT
++
++LINK = "https://cdn.example/v1/abc?sig=1"
++FILE = b'ID3' + bytes(range(256))
++B64 = base64.b64encode(FILE).decode()
++
++
++def event(name, **payload):
++    return json.dumps({"type": "event", "event": name, "payload": payload}).encode() + b'\n'
++
++
++class FindAudioTest(unittest.TestCase):
++    def test_usual_attachment_shapes(self):
++        for payload in (
++                {"attachments": [{"type": "audio", "url": LINK}]},
++                {"attachments": [{"mime_type": "audio/mpeg", "download_url": LINK}]},
++                {"items": [{"type": "file", "filename": "song.MP3", "url": LINK}]},
++                {"items": [{"mime_type": "application/octet-stream", "filename": "a.m4a", "url": LINK}]},
++                {"audio_url": LINK}, {"audioUrl": LINK}, {"voice": {"url": LINK}},
++                {"content": [{"type": "input_audio", "audio": {"url": LINK}}]},
++                {"attachments": [{"mime_type": "audio/ogg", "thumbnail": "https://x/a.png", "url": LINK}]}):
++            self.assertEqual(find_media(AUDIO, payload), LINK, payload)
++        for payload in (
++                {"items": [{"mime_type": "audio/wav", "data_base64": B64}]},
++                {"content": [{"type": "audio", "audio": {"format": "mp3", "data": B64}}]},
++                {"attachments": [{"type": "audio", "content": "data:audio/mpeg;base64," + B64}]},
++                {"audio": "data:audio/mpeg;base64," + B64}):
++            self.assertEqual(find_media(AUDIO, payload), FILE, payload)
++
++    def test_links_in_text(self):
++        for text in ("听 [这首](https://x/a.mp3?t=1)。", '<audio src="https://x/a.mp3?t=1">', "https://x/a.mp3?t=1",
++                     "听故事：https://x/a.mp3?t=1。", "（https://x/a.mp3?t=1），好听", "**https://x/a.mp3?t=1**", "Try https://x/a.mp3?t=1."):
++            self.assertEqual(find_media(AUDIO, {"display_text": text}), "https://x/a.mp3?t=1")
++
++    def test_chinese_punctuation_in_file_names(self):
++        link = "https://x/歌（一）.mp3"
++        self.assertEqual(find_media(AUDIO, {"attachments": [{"type": "audio", "url": link + "?t=1"}]}), link + "?t=1")
++        for text in (link, "听 " + link + "。好听", "[歌](%s)" % link):
++            self.assertEqual(find_media(AUDIO, {"display_text": text}), link)
++        self.assertEqual(find_media(AUDIO, {"display_text": "https://x/about。https://x/b.mp3"}), "https://x/b.mp3")
++
++    def test_muse_file_without_host(self):
++        for payload in ({"attachments": [{"type": "audio", "url": "/files/1/2/x/a.mp3"}]}, {"display_text": "[听](/files/1/2/x/a.mp3)"}):
++            self.assertEqual(find_media(AUDIO, payload), "https://muse.ai/files/1/2/x/a.mp3")
++        for link in ("https://x/files/a.mp3", "https://x/get?path=/files/a.mp3", "https://x/a.mp3?p=/files/b"):
++            self.assertEqual(find_media(AUDIO, {"audio_url": link}), link)
++
++    def test_real_muse_links_are_kept_as_they_are(self):
++        for link in ("https://muse.ai/files/1527423227118367/4815215225420387/u7e7u69kzzktyztrbp8vjo3g/story-zh-20251225.mp3",
++                     "https://muse.ai/files/1527423227118367/1745729646989477/mh8g8obb5542hh6vnr2tnmrm/voice-test-20261228-0936.mp3"):
++            for text in ("%s", "语音来了。%s", "语音来了：%s。", "[语音](%s)", "![语音](%s)", "`%s`", "<%s>", "**%s**", "听\n%s\n好听"):
++                self.assertEqual(find_media(AUDIO, {"display_text": text % link}), link, text)
++            for payload in ({"audio_url": link}, {"attachments": [{"type": "audio", "url": link}]},
++                            {"attachments": [{"mime_type": "audio/mpeg", "content": link}]}, {"files": [{"url": link}]}):
++                self.assertEqual(find_media(AUDIO, payload), link, payload)
++        for host in "abcdefghijklmnopqrstuvwxyz0123456789":     # no letter before the path may look like a separator
++            link = "https://x.%s/files/a.mp3" % host
++            self.assertEqual(find_media(AUDIO, {"display_text": link}), link)
++
++    def test_other_content_is_not_audio(self):
++        for payload in (
++                {"display_text": "看 https://x/a.jpg 和 https://x/about 的 audio"},
++                {"attachments": [{"mime_type": "image/png", "url": LINK, "data_base64": B64}]},
++                {"audio": {"cover_url": LINK, "image": {"mime_type": "image/png", "url": LINK}}},
++                {"reply_to_message": {"audio_url": LINK}}, {"message_id": "audio", "status": "voice"},
++                {"audio": None}, {"audio": {"data": "bad base64"}}, {"attachments": [{"type": "video", "url": LINK}]}):
++            self.assertIsNone(find_media(AUDIO, payload), payload)
++
++
++class FindImageTest(unittest.TestCase):
++    def test_attached_pictures(self):
++        for payload, expected in (
++                ({"attachments": [{"type": "image", "url": LINK}]}, LINK),
++                ({"content": [{"type": "image_url", "image_url": {"url": LINK}}]}, LINK),
++                ({"items": [{"mime_type": "image/png", "thumbnail_url": "https://x/t.png", "url": LINK}]}, LINK),
++                ({"items": [{"mime_type": "image/webp", "data_base64": B64}]}, FILE),
++                ({"attachments": [{"type": "audio", "url": LINK}], "avatar_url": "https://x/a.png"}, None),
++                ({"display_text": "没有图"}, None)):
++            self.assertEqual(find_media(IMAGE, payload), expected, payload)
++
++
++class CacheTest(unittest.TestCase):
++    def cache(self, *events):
++        cache = ReplyCache()
++        cache.begin()
++        cache.note('note')
++        for item in events:
++            cache.feed(item)
++        return cache
++
++    def test_audio_only_reply_reaches_the_device(self):
++        for name in ('message.assistant', 'message.attachment'):
++            cache = self.cache(event(name, message_id='a', attachments=[{"type": "audio", "url": LINK}]))
++            row = json.loads(cache.page('/chat/history?after_seq=1&caption=1&mirror=1'))['result']['chat_events'][0]
++            self.assertEqual(row['display_text'], AUDIO_ONLY)
++            self.assertNotIn('audio', row)
++            self.assertEqual(cache.speech_text('note', 'a'), AUDIO_FAILED)
++            self.assertEqual(cache.speech_audio('note', 'a'), LINK)
++
++    def test_attached_picture_is_offered_to_the_device(self):
++        cache = self.cache(event('message.assistant', message_id='a', display_text='看图', attachments=[{"type": "image", "url": LINK}]),
++                           event('message.assistant', message_id='b', attachments=[{"mime_type": "image/png", "data_base64": B64}]))
++        after, rows = 1, []
++        for _ in 'ab':
++            rows.append(json.loads(cache.page('/chat/history?after_seq=%d&caption=1&mirror=1' % after))['result']['chat_events'][0])
++            after = rows[-1]['seq']
++        self.assertEqual([(row['display_text'], row['image']) for row in rows], [('看图', True), ('[图片]', True)])
++        self.assertEqual([cache.image_url(row['seq']) for row in rows], [LINK, FILE])
++        self.assertEqual(cache.speech_text('note', 'b'), '。')
++
++    def test_audio_after_streamed_text_and_plain_text(self):
++        cache = self.cache(event('delta.message_start', message_id='a'), event('delta.text_append', message_id='a', text='你好'),
++                           event('delta.message_done', message_id='a', audio={"data": B64}),
++                           event('message.assistant', message_id='b', display_text='只有文字'))
++        self.assertEqual((cache.speech_text('note', 'a'), cache.speech_audio('note', 'a')), ('你好', FILE))
++        self.assertIsNone(cache.speech_audio('note', 'b'))
++
++    def test_voice_bubble_after_the_text_was_read(self):
++        bubble = event('message.assistant', message_id='a', display_text='语音来了。', attachments=[{"type": "audio", "url": LINK}])
++        cache = self.cache(event('delta.message_start', message_id='a'), event('delta.text_append', message_id='a', text='语音来了。'),
++                           event('delta.message_done', message_id='a'))
++        def page(after):
++            return json.loads(cache.page('/chat/history?after_seq=%d&caption=1&mirror=1' % after))['result']['chat_events']
++        first = page(1)[0]
++        self.assertEqual((first['display_text'], cache.speech_audio('note', 'a')), ('语音来了。', None))
++        cache.feed(bubble)
++        cache.feed(bubble)      # delivered twice, played once
++        second = page(first['seq'])[0]
++        self.assertEqual((second['display_text'], second['reply_to_message_id']), (AUDIO_ONLY, 'note'))
++        self.assertEqual((cache.speech_text('note', second['message_id']), cache.speech_audio('note', second['message_id'])), (AUDIO_FAILED, LINK))
++        self.assertEqual(page(second['seq']), [])
++        for url in (LINK.replace("sig=1", "sig=2"), "https://cdn.example/v1/other"):
++            cache.feed(event('message.assistant', message_id='a', display_text='语音来了。', audio_url=url))
++        third = page(second['seq'])[0]      # a second bubble; the re-signed link is not one
++        self.assertEqual(cache.speech_audio('note', third['message_id']), "https://cdn.example/v1/other")
++        self.assertEqual(page(third['seq']), [])
++
++    def test_audio_card_as_muse_sends_it(self):
++        # Shape taken from a diagnostic report; the card arrives before the text is done.
++        def card(name, url=LINK, kind='audio', mime='audio/mpeg', **more):
++            return event('delta.presentation', id=name, message_id='note', kind=kind, display_text='语音', reply_to_text='好的',
++                         fallback_text='[audio] voice.mp3', state={"data": {}, "version": 1}, chat_event_seq=5,
++                         data={kind: {"byte_len": 9, "label": "语音", "mime": mime, "missing": False,
++                                      "path": "/home/agent/voice.mp3", "variants": {"original": url}}}, **more)
++        cache = self.cache(event('delta.message_start', message_id='a', reply_to_message_id=''), card('p1'),
++                           event('delta.text_append', message_id='a', text='语音来了。', presentations=[]))
++        def page(after):
++            return json.loads(cache.page('/chat/history?after_seq=%d&caption=1&mirror=1' % after))['result']['chat_events']
++        self.assertFalse(page(1)[0]['display_text_ready'])
++        cache.feed(event('delta.message_done', message_id='a', presentations=[]))
++        text = page(1)[0]
++        self.assertEqual((text['display_text'], cache.speech_audio('note', 'a')), ('语音来了。', None))
++        sound = page(text['seq'])[0]
++        self.assertEqual((sound['display_text'], sound['display_text_ready'], sound['reply_to_message_id']), (AUDIO_ONLY, True, 'note'))
++        self.assertEqual((cache.speech_text('note', 'p1'), cache.speech_audio('note', 'p1')), (AUDIO_FAILED, LINK))
++        cache.feed(card('p1', LINK.replace("sig=1", "sig=2")))      # an update is not a second sound
++        self.assertEqual(page(sound['seq']), [])
++        cache.feed(card('p2', 'https://cdn.example/a.png', 'image', 'image/png'))
++        picture = page(sound['seq'])[0]
++        self.assertEqual((picture['display_text'], picture['image']), ('[图片]', True))
++        self.assertEqual(cache.rows['note']['event_name'], 'message.user')
++        cache.feed(event('delta.presentation', id='p3', message_id='note', kind='poll', display_text='投票', data={"poll": {}}))
++        cache.feed(card('p4', role='user'))
++        self.assertEqual(page(picture['seq']), [])
++
++    def test_report_shows_how_far_a_sound_got(self):
++        message_shape.clear()
++        cache = ReplyCache()
++        cache.feed(event('delta.presentation', id='p', kind='audio', data={"audio": {"mime": "audio/mpeg", "variants": {"original": LINK}}}))
++        self.assertIn(AUDIO_FOUND, message_shape.report())
++        self.assertNotIn(AUDIO_SERVED, message_shape.report())
++        cache.page('/chat/history?after_seq=0&caption=1&mirror=1')
++        self.assertIn(AUDIO_SERVED, message_shape.report())
++        self.assertNotIn(LINK, message_shape.report())
++        message_shape.clear()
++
++    def test_text_overtaken_by_a_card_is_still_read(self):
++        cache = ReplyCache()        # mirroring the phone's chat, no turn of the device
++        def page(after):
++            return json.loads(cache.page('/chat/history?after_seq=%d&caption=1&mirror=1' % after))['result']['chat_events']
++        cache.feed(event('delta.message_start', message_id='a'))
++        cache.feed(event('delta.presentation', id='p', kind='audio', data={"audio": {"mime": "audio/mpeg", "variants": {"original": LINK}}}))
++        sound = page(0)[0]
++        self.assertEqual(sound['message_id'], 'p')
++        cache.feed(event('delta.text_append', message_id='a', text='语音来了。'))
++        cache.feed(event('delta.message_done', message_id='a'))
++        text = page(sound['seq'])[0]
++        self.assertEqual(text['display_text'], '语音来了。')
++        cache.feed(event('message.assistant', message_id='a', display_text='语音来了。'))
++        self.assertEqual(page(text['seq']), [])
++
++    def test_typed_content_parts(self):
++        cache = self.cache(event('message.assistant', message_id='a', content=[{"type": "text", "text": "听"}, {"type": "audio", "url": LINK}]),
++                           event('message.attachment', message_id='b', content=[{"type": "audio", "url": LINK}]))
++        self.assertEqual((cache.speech_text('note', 'a'), cache.speech_audio('note', 'a')), ('听', LINK))
++        self.assertEqual((cache.speech_text('note', 'b'), cache.speech_audio('note', 'b')), (AUDIO_FAILED, LINK))
++
++    def test_attachment_during_streaming(self):
++        for name in ('message.attachment', 'delta.attachment'):
++            cache = self.cache(event('delta.message_start', message_id='a'), event('delta.text_append', message_id='a', text='前半'),
++                               event(name, message_id='a', audio_url=LINK), event('delta.text_append', message_id='a', text='后半'))
++            self.assertIsNone(cache.speech_text('note', 'a'))
++            cache.feed(event('delta.message_done', message_id='a'))
++            self.assertEqual((cache.speech_text('note', 'a'), cache.speech_audio('note', 'a')), ('前半后半', LINK))
++        cache = self.cache(event('delta.message_start', message_id='a', audio_url=LINK), event('delta.message_done', message_id='a'))
++        self.assertEqual(cache.rows['a']['display_text'], AUDIO_ONLY)
++        cache = self.cache(event('delta.message_start', message_id='a'), event('message.attachment', message_id='a', content='说明', audio_url=LINK),
++                           event('delta.message_done', message_id='a'))
++        self.assertEqual(cache.speech_text('note', 'a'), '说明')
++
++    def test_encoded_file_is_not_shown_as_text(self):
++        for content in ("data:audio/mpeg;base64," + B64, B64):
++            cache = self.cache(event('message.assistant', message_id='a', mime_type='audio/mpeg', content=content))
++            self.assertEqual((cache.rows['a']['display_text'], cache.speech_audio('note', 'a')), (AUDIO_ONLY, FILE))
++
++    def test_users_own_voice_is_not_played_back_and_old_files_are_dropped(self):
++        cache = self.cache(event('message.user', message_id='u', audio_url=LINK), event('message.attachment', message_id='v', role='user', audio_url=LINK))
++        self.assertNotIn('audio', cache.rows['u'])
++        self.assertNotIn('v', cache.rows)
++        for name in 'ab':
++            cache.feed(event('message.assistant', message_id=name, audio=B64))
++        self.assertIsNone(cache.rows['a']['audio'])
++        self.assertEqual(cache.rows['b']['audio'], FILE)
++
++
++@unittest.skipUnless(JAVAC, 'Java toolchain unavailable')
++class ResamplerTest(unittest.TestCase):
++    def test_tones_keep_length_and_level_without_aliases(self):
++        source = r'''
++import ai.muse.passport.MonoResampler;
++class ResamplerHarness {
++    static double level(int rate,double hz,int chunk) {
++        MonoResampler r=new MonoResampler(rate);float[] all=new float[rate];
++        for(int i=0;i<rate;i++)all[i]=(float)(.5*Math.sin(2*Math.PI*hz*i/rate));
++        short[] out=new short[16100];int n=0;
++        for(int at=0;at<rate;at+=chunk){short[] s=r.feed(java.util.Arrays.copyOfRange(all,at,Math.min(rate,at+chunk)));System.arraycopy(s,0,out,n,s.length);n+=s.length;}
++        short[] s=r.finish();System.arraycopy(s,0,out,n,s.length);n+=s.length;
++        if(n!=16000)throw new AssertionError(rate+" gave "+n);
++        double sum=0;for(int i=1000;i<15000;i++){double v=out[i]/32768.0;sum+=v*v;
++            if(hz<4000 && Math.abs(v-.5*Math.sin(2*Math.PI*hz*i/16000))>.02)throw new AssertionError(rate+" distorted at "+i);}
++        return Math.sqrt(sum/14000);
++    }
++    public static void main(String[] a) {
++        for(int rate:new int[]{8000,16000,22050,24000,44100,48000})for(int chunk:new int[]{7,1152})
++            if(Math.abs(level(rate,1000,chunk)-.3535)>.01)throw new AssertionError("level "+rate);
++        for(int rate:new int[]{44100,48000})if(level(rate,12000,1024)>.01)throw new AssertionError("alias "+rate);
++    }
++}
++'''
++        with tempfile.TemporaryDirectory() as directory:
++            java = Path(directory) / 'ResamplerHarness.java'
++            java.write_text(source)
++            subprocess.run([JAVAC, '-d', directory, str(java), str(ROOT / 'android/app/src/main/java/ai/muse/passport/MonoResampler.java')], check=True)
++            subprocess.run([str(Path(JAVAC).with_name('java')), '-cp', directory, 'ResamplerHarness'], check=True)
+diff --git a/android/tests/test_retry.py b/android/tests/test_retry.py
+new file mode 100644
+index 0000000..ab5ee22
+--- /dev/null
++++ b/android/tests/test_retry.py
+@@ -0,0 +1,42 @@
++"""Run the real download retry helper."""
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++from test_empty_speech import JAVAC, ROOT
++
++HARNESS = r'''
++package ai.muse.passport;
++import java.io.IOException;
++class RetryHarness {
++    static class Fatal extends IOException implements Retry.Permanent {}
++    static int calls;
++    static void require(boolean value){if(!value)throw new AssertionError("calls="+calls);}
++    static boolean fails(long budget,long[] delays,Retry.Check check,Retry.Attempt attempt) {
++        calls=0;
++        try{Retry.run(budget,delays,check,attempt);return false;}catch(Exception e){return true;}
++    }
++    public static void main(String[] args) {
++        long[] delays={10,10,10};
++        require(!fails(5000,delays,()->{},left->{if(++calls<3)throw new IOException("HTTP 404");}) && calls==3);
++        require(fails(5000,delays,()->{},left->{calls++;throw new IOException("HTTP 404");}) && calls==4);
++        require(fails(5000,delays,()->{},left->{calls++;throw new Fatal();}) && calls==1);
++        require(fails(200,new long[]{1000},()->{},left->{calls++;require(left<=200);throw new IOException();}) && calls==1);
++        boolean[] stopped={false};long start=System.nanoTime();
++        require(fails(60000,new long[]{30000},()->{if(stopped[0])throw new InterruptedException();},left->{
++            calls++;new Thread(()->{try{Thread.sleep(100);}catch(InterruptedException e){}stopped[0]=true;}).start();throw new IOException();}) && calls==1);
++        require(System.nanoTime()-start<5_000_000_000L);
++    }
++}
++'''
++
++
++@unittest.skipUnless(JAVAC, 'Java toolchain unavailable')
++class RetryTest(unittest.TestCase):
++    def test_retries_passing_failures_only_and_stops_on_cancel(self):
++        with tempfile.TemporaryDirectory() as directory:
++            java = Path(directory) / 'RetryHarness.java'
++            java.write_text(HARNESS)
++            subprocess.run([JAVAC, '-d', directory, str(java), str(ROOT / 'android/app/src/main/java/ai/muse/passport/Retry.java')], check=True)
++            subprocess.run([str(Path(JAVAC).with_name('java')), '-cp', directory, 'ai.muse.passport.RetryHarness'], check=True)
+diff --git a/android/tests/test_system_tts.py b/android/tests/test_system_tts.py
+index 26bd344..8e869a7 100644
+--- a/android/tests/test_system_tts.py
++++ b/android/tests/test_system_tts.py
+@@ -37,7 +37,9 @@ class Voice {
+     Set<String> getFeatures(){return missing?Set.of("notInstalled"):Set.of();}
+ }
+ class TextToSpeech {
+-    static final int SUCCESS=0;
++    static final int SUCCESS=0, LANG_AVAILABLE=0;
++    static boolean speaksChinese;
++    static Voice chosen;
+     static class Engine {static final String KEY_FEATURE_NOT_INSTALLED="notInstalled";}
+     static Set<Voice> available=Set.of(new Voice(false,false));
+     static int created,closed;
+@@ -48,6 +50,8 @@ class TextToSpeech {
+     void setOnUtteranceProgressListener(UtteranceProgressListener l){listener=l;}
+     Set<Voice> getVoices(){return connected&&!failConnection?available:null;}
+     int setVoice(Voice voice){return connected?SUCCESS:-1;}
++    int setLanguage(Locale locale){return connected&&!failConnection&&speaksChinese&&"zh".equals(locale.getLanguage())?LANG_AVAILABLE:-2;}
++    Voice getVoice(){return chosen;}
+     String getDefaultEngine(){return "test.engine";}
+     void shutdown(){closed++;connected=false;}
+     void stop(){}
+@@ -83,6 +87,17 @@ class SpeechEngine {
+             TextToSpeech.available=Set.of(new Voice(true,false),new Voice(false,true));engine.awaitCheck();
+             require(systemVoice==SystemVoice.MISSING,"network/uninstalled voice selected as offline");
+             require(TextToSpeech.created==3,"missing voice data must not cause rebind loop");
++            try{engine.systemPCM("正文。");throw new AssertionError("engine without Chinese accepted");}catch(IOException expected){}
++            TextToSpeech.speaksChinese=true;
++            for(Voice refused:new Voice[]{null,new Voice(true,false),new Voice(false,true)}){
++                TextToSpeech.chosen=refused;engine.awaitCheck();
++                require(systemVoice==SystemVoice.MISSING,"fallback offered a voice that is not known to be offline");
++                try{engine.systemPCM("正文。");throw new AssertionError("reply text may leave the phone");}catch(IOException expected){}
++            }
++            TextToSpeech.chosen=new Voice(false,false);engine.awaitCheck();
++            require(systemVoice==SystemVoice.READY,"preview disabled although the fallback voice works");
++            require(Arrays.equals(engine.systemPCM("正文。"),new short[]{1,2}),"Chinese engine without a listed voice stayed silent");
++            TextToSpeech.speaksChinese=false;
+             TextToSpeech.failConnection=true;engine.awaitCheck();
+             require(systemVoice==SystemVoice.UNAVAILABLE,"connection failure mislabeled missing data");
+             require(TextToSpeech.created==4,"failed connection must retry only once");
