@@ -1,5 +1,5 @@
 diff --git a/android/app/build.gradle b/android/app/build.gradle
-index adaeadd..0bd7792 100644
+index adaeadd..99cdbf2 100644
 --- a/android/app/build.gradle
 +++ b/android/app/build.gradle
 @@ -11,8 +11,8 @@ android {
@@ -8,8 +8,8 @@ index adaeadd..0bd7792 100644
          targetSdk 35
 -        versionCode 9
 -        versionName '1.0.5'
-+        versionCode 20
-+        versionName '1.0.15'
++        versionCode 21
++        versionName '1.0.16'
          ndk { abiFilters 'arm64-v8a' }
          externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
      }
@@ -181,7 +181,7 @@ index aa90184..8827e62 100644
          @Override public void onClosing(WebSocket ws,int code,String reason) { ws.close(code,null); closed.set(true); }
 diff --git a/android/app/src/main/java/ai/muse/passport/ReplyAudio.java b/android/app/src/main/java/ai/muse/passport/ReplyAudio.java
 new file mode 100644
-index 0000000..dbb50fe
+index 0000000..f83dacc
 --- /dev/null
 +++ b/android/app/src/main/java/ai/muse/passport/ReplyAudio.java
 @@ -0,0 +1,118 @@
@@ -222,7 +222,7 @@ index 0000000..dbb50fe
 +    private static void download(String url,File file,Check check,CallHolder calls) throws Exception {
 +        // The app allows no cleartext traffic.
 +        if(url.regionMatches(true,0,"http://",0,7))url="https://"+url.substring(7);
-+        Call call=CLIENT.newCall(new Request.Builder().url(url).header("User-Agent","Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.15")
++        Call call=CLIENT.newCall(new Request.Builder().url(url).header("User-Agent","Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.16")
 +                .header("Accept","audio/*,*/*;q=0.8").build());
 +        calls.set(call);
 +        try(Response response=call.execute()) {
@@ -305,7 +305,7 @@ index 0000000..dbb50fe
 +}
 diff --git a/android/app/src/main/java/ai/muse/passport/ReplyImage.java b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
 new file mode 100644
-index 0000000..57aa589
+index 0000000..270a36f
 --- /dev/null
 +++ b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
 @@ -0,0 +1,155 @@
@@ -379,7 +379,7 @@ index 0000000..57aa589
 +        try {
 +            Request req = new Request.Builder()
 +                    .url(u)
-+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.15")
++                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.16")
 +                    .header("Accept", "image/*,*/*;q=0.8")
 +                    .build();
 +            try (Response resp = CLIENT.newCall(req).execute()) {
@@ -690,7 +690,7 @@ index 0000000..131f5a4
 +    except Exception as error:
 +        LOG.note("无法解析的消息：%s" % type(error).__name__)
 diff --git a/android/app/src/main/python/passport_bridge.py b/android/app/src/main/python/passport_bridge.py
-index e3dab48..56436e6 100644
+index e3dab48..264104f 100644
 --- a/android/app/src/main/python/passport_bridge.py
 +++ b/android/app/src/main/python/passport_bridge.py
 @@ -5,9 +5,12 @@ before the bridge resumes; neither logs nor APKs contain account credentials.
@@ -855,7 +855,7 @@ index e3dab48..56436e6 100644
          root = (self.credentials.get("api_url_v2") or "https://api.muse.ai").rstrip("/")
          result = json.loads(await asyncio.to_thread(self.network.http, method, root + path,
 -            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.2"}),
-+            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.15"}),
++            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.16"}),
              compact(body) if body is not None else ""))
          try:
              payload = json.loads(result["body"])
@@ -1195,10 +1195,10 @@ index 8c37524..8831f9d 100644
                      users.append(text)
 diff --git a/android/app/src/main/python/reply_media.py b/android/app/src/main/python/reply_media.py
 new file mode 100644
-index 0000000..8dc3a70
+index 0000000..d047036
 --- /dev/null
 +++ b/android/app/src/main/python/reply_media.py
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,106 @@
 +"""Find the picture, voice or audio file attached to a Muse reply.
 +
 +Muse does not document how it attaches files, so accept the usual shapes: a
@@ -1225,8 +1225,9 @@ index 0000000..8dc3a70
 +# Chinese punctuation right after a link is not part of it.
 +_LINK = re.compile(r"https?://[^\s<>\"')\]\u2018-\u201d\u2026\u3000-\u303f\uff00-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65]+(?<![.,;:!?*])", re.I)
 +# Muse serves its generated files here; messages may leave out the host.
++# Not re.I: the "i" of muse.ai would then match the Turkish dotless i in the range.
 +_SITE = "https://muse.ai"
-+_SITE_FILE = re.compile(r"(?:^|(?<=[\s(\[<\"'\u0080-\uffff]))/files/[^\s<>\"')\]]+", re.I)
++_SITE_FILE = re.compile(r"(?:^|(?<=[\s(\[<\"'\u0080-\uffff]))/files/[^\s<>\"')\]]+")
 +_WHOLE_LINK = re.compile(r"https?://(?:(?!(?<=[^\x00-\x7f])https?://)[^\s<>\"])+", re.I)
 +_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{64}")
 +
@@ -1745,10 +1746,10 @@ index 9a0c093..baba296 100644
 +        self.assertIsNone(c.image_url(99))
 diff --git a/android/tests/test_reply_media.py b/android/tests/test_reply_media.py
 new file mode 100644
-index 0000000..c99ca46
+index 0000000..6d97e1c
 --- /dev/null
 +++ b/android/tests/test_reply_media.py
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,208 @@
 +import base64
 +import json
 +from pathlib import Path
@@ -1803,6 +1804,18 @@ index 0000000..c99ca46
 +            self.assertEqual(find_media(AUDIO, payload), "https://muse.ai/files/1/2/x/a.mp3")
 +        for link in ("https://x/files/a.mp3", "https://x/get?path=/files/a.mp3", "https://x/a.mp3?p=/files/b"):
 +            self.assertEqual(find_media(AUDIO, {"audio_url": link}), link)
++
++    def test_real_muse_links_are_kept_as_they_are(self):
++        for link in ("https://muse.ai/files/1527423227118367/4815215225420387/u7e7u69kzzktyztrbp8vjo3g/story-zh-20251225.mp3",
++                     "https://muse.ai/files/1527423227118367/1745729646989477/mh8g8obb5542hh6vnr2tnmrm/voice-test-20261228-0936.mp3"):
++            for text in ("%s", "语音来了。%s", "语音来了：%s。", "[语音](%s)", "![语音](%s)", "`%s`", "<%s>", "**%s**", "听\n%s\n好听"):
++                self.assertEqual(find_media(AUDIO, {"display_text": text % link}), link, text)
++            for payload in ({"audio_url": link}, {"attachments": [{"type": "audio", "url": link}]},
++                            {"attachments": [{"mime_type": "audio/mpeg", "content": link}]}, {"files": [{"url": link}]}):
++                self.assertEqual(find_media(AUDIO, payload), link, payload)
++        for host in "abcdefghijklmnopqrstuvwxyz0123456789":     # no letter before the path may look like a separator
++            link = "https://x.%s/files/a.mp3" % host
++            self.assertEqual(find_media(AUDIO, {"display_text": link}), link)
 +
 +    def test_other_content_is_not_audio(self):
 +        for payload in (
