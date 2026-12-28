@@ -1,0 +1,727 @@
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index adaeadd..9da0c0f 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -11,8 +11,8 @@ android {
+         applicationId 'ai.muse.passport'
+         minSdk 26
+         targetSdk 35
+-        versionCode 9
+-        versionName '1.0.5'
++        versionCode 13
++        versionName '1.0.9'
+         ndk { abiFilters 'arm64-v8a' }
+         externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
+     }
+diff --git a/android/app/src/main/java/ai/muse/passport/BridgeService.java b/android/app/src/main/java/ai/muse/passport/BridgeService.java
+index fffeaf1..3a98cbf 100644
+--- a/android/app/src/main/java/ai/muse/passport/BridgeService.java
++++ b/android/app/src/main/java/ai/muse/passport/BridgeService.java
+@@ -283,6 +283,10 @@ public final class BridgeService extends Service {
+         return (speechSupported?(speechFollowSupported?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\"}":"{\"reply_speech\":\"opus-16000-60-v1\"}"):"").getBytes(StandardCharsets.UTF_8);
+     }
+     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}
++    /** Reply picture for the Passport: download, scale and re-encode as JPEG. */
++    public byte[] replyImage(String url) {
++        return ReplyImage.fetch(url);
++    }
+     public void replySpeech(long session,String text,long limit,long connection,boolean follow) {
+         if(!speechSupported || connection!=epoch)return;
+         speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported);
+diff --git a/android/app/src/main/java/ai/muse/passport/MainActivity.java b/android/app/src/main/java/ai/muse/passport/MainActivity.java
+index 19d59cd..fd82b6f 100644
+--- a/android/app/src/main/java/ai/muse/passport/MainActivity.java
++++ b/android/app/src/main/java/ai/muse/passport/MainActivity.java
+@@ -118,7 +118,8 @@ public final class MainActivity extends Activity {
+         add(guide,text("开始对话",18,INK,true),0);
+         add(guide,text("01  按住 OK 说话，松开发送\n02  短按上下键，阅读转录与回复\n03  长按下键，打开设备设置",15,INK,false),14);
+         add(guide,text("首次使用先刷入配套固件，在本应用设备设置中保存 SDK token，再到 Muse App 完成账号与 Wi-Fi 初始化。日常对话使用手机网络。蓝牙配对请输入设备显示的六位数字。",14,MUTED,false),14);
+-        TextView about=text("社区项目 · 1.0.2\n使用手机当前网络。网络受限时，请确保本应用可以连接 Muse。",12,MUTED,false);about.setGravity(Gravity.CENTER);add(box,about,24);
++        String appVersion="";try{appVersion=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(PackageManager.NameNotFoundException ignored){}if(appVersion==null)appVersion="";
++        TextView about=text("社区项目 · "+appVersion+"\n使用手机当前网络。网络受限时，请确保本应用可以连接 Muse。",12,MUTED,false);about.setGravity(Gravity.CENTER);add(box,about,24);
+         setContentView(scroll);
+     }
+     private void deviceSettings() {
+diff --git a/android/app/src/main/java/ai/muse/passport/ReplyImage.java b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
+new file mode 100644
+index 0000000..272c253
+--- /dev/null
++++ b/android/app/src/main/java/ai/muse/passport/ReplyImage.java
+@@ -0,0 +1,137 @@
++package ai.muse.passport;
++
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.Rect;
++import android.util.Log;
++
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.concurrent.TimeUnit;
++
++import okhttp3.OkHttpClient;
++import okhttp3.Request;
++import okhttp3.Response;
++
++/**
++ * Fetches a picture link from the conversation for the Passport and turns it
++ * into a small baseline JPEG (<= 240x161, the reply image area on the ST7789).
++ * The phone handles PNG / WebP / GIF / BMP and alpha, so the device only ever
++ * sees a plain JPEG streamed over the BLE request channel.
++ */
++final class ReplyImage {
++    private static final String TAG = "MuseReplyImage";
++    static final int MAX_W = 240;
++    static final int MAX_H = 161;
++    private static final int MAX_BYTES = 8 * 1024 * 1024;
++    private static final int QUALITY = 78;
++
++    private static final OkHttpClient CLIENT = new OkHttpClient.Builder()
++            .connectTimeout(15, TimeUnit.SECONDS)
++            .readTimeout(25, TimeUnit.SECONDS)
++            .callTimeout(40, TimeUnit.SECONDS)
++            .followRedirects(true)
++            .followSslRedirects(true)
++            .build();
++
++    private ReplyImage() {}
++
++    /** Blocking; called from a background thread by passport_bridge.py. */
++    static byte[] fetch(String url) {
++        if (url == null) return null;
++        String u = url.trim();
++        if (!(u.startsWith("http://") || u.startsWith("https://"))) {
++            Log.w(TAG, "unsupported url scheme");
++            return null;
++        }
++        // The app allows no cleartext traffic, and picture hosts all serve HTTPS.
++        if (u.startsWith("http://")) u = "https://" + u.substring(7);
++        try {
++            Request req = new Request.Builder()
++                    .url(u)
++                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) MusePassport/1.0.9")
++                    .header("Accept", "image/*,*/*;q=0.8")
++                    .build();
++            try (Response resp = CLIENT.newCall(req).execute()) {
++                if (!resp.isSuccessful() || resp.body() == null) {
++                    Log.w(TAG, "picture HTTP " + resp.code());
++                    return null;
++                }
++                byte[] raw = readLimited(resp.body().byteStream());
++                if (raw == null || raw.length == 0) {
++                    Log.w(TAG, "picture empty or over " + MAX_BYTES + " bytes");
++                    return null;
++                }
++                byte[] jpeg = toJpeg(raw, u);
++                if (jpeg != null) {
++                    Log.i(TAG, "picture ready: " + raw.length + "B -> " + jpeg.length + "B JPEG");
++                }
++                return jpeg;
++            }
++        } catch (Exception e) {
++            Log.w(TAG, "picture fetch failed: " + e);
++            return null;
++        }
++    }
++
++    private static byte[] readLimited(InputStream in) throws IOException {
++        ByteArrayOutputStream out = new ByteArrayOutputStream(32768);
++        byte[] buf = new byte[8192];
++        int n;
++        while ((n = in.read(buf)) > 0) {
++            if (out.size() + n > MAX_BYTES) return null;
++            out.write(buf, 0, n);
++        }
++        return out.toByteArray();
++    }
++
++    private static byte[] toJpeg(byte[] raw, String url) {
++        BitmapFactory.Options bounds = new BitmapFactory.Options();
++        bounds.inJustDecodeBounds = true;
++        BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
++        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
++            Log.w(TAG, "not a decodable image (" + bounds.outMimeType + ") " + url);
++            return null;
++        }
++        int sample = 1;
++        while ((bounds.outWidth / (sample * 2)) >= MAX_W
++                || (bounds.outHeight / (sample * 2)) >= MAX_H) {
++            sample *= 2;
++        }
++        BitmapFactory.Options opts = new BitmapFactory.Options();
++        opts.inSampleSize = sample;
++        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
++        Bitmap src = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
++        if (src == null) {
++            Log.w(TAG, "decode failed (" + bounds.outMimeType + ")");
++            return null;
++        }
++        int sw = src.getWidth(), sh = src.getHeight();
++        float scale = Math.min((float) MAX_W / sw, (float) MAX_H / sh);
++        if (scale > 1f && sw >= 8 && sh >= 8) scale = 1f; // keep small pictures as they are
++        int w = Math.max(1, Math.round(sw * scale));
++        int h = Math.max(1, Math.round(sh * scale));
++        if (w < 8 || h < 8) { // the firmware refuses pictures under 8px
++            float up = Math.max(8f / w, 8f / h);
++            w = Math.min(MAX_W, Math.max(8, Math.round(w * up)));
++            h = Math.min(MAX_H, Math.max(8, Math.round(h * up)));
++        }
++        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
++        Canvas c = new Canvas(out);
++        c.drawColor(Color.WHITE); // transparent PNG/WebP becomes white, not black
++        Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
++        c.drawBitmap(src, new Rect(0, 0, sw, sh), new Rect(0, 0, w, h), p);
++        ByteArrayOutputStream jpg = new ByteArrayOutputStream(16384);
++        boolean ok = out.compress(Bitmap.CompressFormat.JPEG, QUALITY, jpg);
++        src.recycle();
++        out.recycle();
++        if (!ok) return null;
++        Log.i(TAG, "converted " + bounds.outWidth + "x" + bounds.outHeight + " " + bounds.outMimeType
++                + " -> " + w + "x" + h + " JPEG (sample " + sample + ")");
++        return jpg.toByteArray();
++    }
++}
+\ No newline at end of file
+diff --git a/android/app/src/main/java/ai/muse/passport/SpeechEngine.java b/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
+index d7f6a01..ea83e11 100644
+--- a/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
++++ b/android/app/src/main/java/ai/muse/passport/SpeechEngine.java
+@@ -165,8 +165,12 @@ final class SpeechEngine {
+         }finally{if(current==run)current=null;}
+     }
+     private short[] systemPCM(String text) throws Exception {
+-        Voice voice=localVoice();
+-        if(voice==null || tts.setVoice(voice)!=TextToSpeech.SUCCESS)throw new IOException("Install Chinese offline voice");
++        Voice voice=null;
++        try{voice=localVoice();}catch(IOException ignored){/* No voice list; the language may still work. */}
++        // Many phone engines speak Chinese but list no offline Chinese voice.
++        // Asking for the language lets the engine pick whatever voice it has.
++        if((voice==null || tts.setVoice(voice)!=TextToSpeech.SUCCESS) && tts.setLanguage(Locale.SIMPLIFIED_CHINESE)<TextToSpeech.LANG_AVAILABLE)
++            throw new IOException("Install Chinese voice");
+         Capture c=new Capture();capture=c;File file=File.createTempFile("speech-",".wav",context.getCacheDir());
+         try {
+             if(tts.synthesizeToFile(text,new Bundle(),file,c.id)!=TextToSpeech.SUCCESS)throw new IOException("System voice synthesis");
+diff --git a/android/app/src/main/python/passport_bridge.py b/android/app/src/main/python/passport_bridge.py
+index e3dab48..c6cd481 100644
+--- a/android/app/src/main/python/passport_bridge.py
++++ b/android/app/src/main/python/passport_bridge.py
+@@ -8,6 +8,7 @@ import json
+ import re
+ import struct
+ import threading
++from urllib.parse import parse_qs, urlsplit
+ from reply_cache import ReplyCache
+ from audio_codec import AudioUpload, HEAD
+ from musegadget.link_client import LinkSession, DeviceDescription, Outcome
+@@ -148,6 +149,7 @@ class PhoneSession(LinkSession):
+             print("PassportBridge reply event=%s chars=%d parent_known=%s ack_ids=%d" %
+                   (event, chars, parent_known, aliases)))
+         self.note_request = None
++        self.image = None  # (url, download task) of the latest reply picture
+         self.audio = {}
+ 
+     def _handle(self, message):
+@@ -180,22 +182,62 @@ class PhoneSession(LinkSession):
+             for packet in frames.frames:
+                 await self._ws.send(packet)
+ 
++    async def _respond(self, identifier, data):
++        for offset in range(0, max(1, len(data)), 1800):
++            part = data[offset:offset + 1800]
++            await self.bridge.responses.put((RESPONSE, identifier,
++                struct.pack("<hB", 200 if offset == 0 else 0, int(offset + len(part) == len(data))) + part))
++
++    async def _send_image(self, identifier, path):
++        """One chunk of a reply picture. Firmware v8 names the row (id) and pulls
++        off/n slices; v6 and v7 send the URL (u) and take the whole JPEG."""
++        query = {key: values[0] for key, values in parse_qs(urlsplit(path).query).items()}
++        jpeg = None
++        try:
++            url = query.get("u") or self.cache.image_url(int(query["id"]))
++            if url:
++                if self.image is None or self.image[0] != url:
++                    self.image = url, asyncio.create_task(asyncio.to_thread(self.bridge.callbacks.replyImage, url))
++                download = self.image
++                # Shielded: every chunk of the picture shares this download.
++                jpeg = await asyncio.shield(download[1])
++                if not jpeg and self.image is download:
++                    self.image = None   # let the device's retry download again
++        except Exception as error:
++            self.image = None
++            print("PassportBridge reply image failed: %s" % type(error).__name__)
++        if not jpeg:
++            await self.bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
++            return
++        jpeg = bytes(jpeg)
++        if "n" in query:
++            start = int(query.get("off", 0))
++            jpeg = jpeg[start:start + min(1800, int(query["n"]))]
++        await self._respond(identifier, jpeg)
++
+     async def command(self, kind, identifier, data):
+         if self.registered_at is None:
+             raise ConnectionError("Muse 尚未连接")
+         if kind == OPEN:
+             info = json.loads(data)
+-            if info.get("path", "").split("?")[0] not in ("/chat/history", "/chat/stream", "/passport/reader"):
++            local = info.get("path", "").split("?")[0]
++            if local not in ("/chat/history", "/chat/stream", "/passport/reader", "/passport/image"):
+                 raise ValueError("Unsupported request path")
+-            if info["path"].split("?")[0] in ("/chat/history", "/passport/reader"):
++            if local in ("/chat/history", "/passport/reader", "/passport/image"):
+                 if info["verb"] != "GET":
+-                    raise ValueError("Local cache endpoints require GET")
+-                data = (self.cache.reader_page(info["path"]) if info["path"].split("?")[0] == "/passport/reader"
+-                        else self.cache.page(info["path"]))
+-                for offset in range(0, len(data), 1800):
+-                    part = data[offset:offset + 1800]
+-                    await self.bridge.responses.put((RESPONSE, identifier,
+-                        struct.pack("<hB", 200 if offset == 0 else 0, int(offset + len(part) == len(data))) + part))
++                    raise ValueError("Local endpoints require GET")
++                if local == "/passport/image":
++                    # Downloading takes seconds. Commands are handled one at a time,
++                    # so waiting here would hold up speech, polling and a new note.
++                    task = asyncio.create_task(self._send_image(identifier, info["path"]))
++                    self._tasks.add(task)
++                    task.add_done_callback(self._tasks.discard)
++                    return
++                if local == "/passport/reader":
++                    data = self.cache.reader_page(info["path"])
++                else:
++                    data = self.cache.page(info["path"])
++                await self._respond(identifier, data)
+                 return
+             self.cache.begin()
+             self.note_request = identifier
+@@ -297,7 +339,7 @@ class Bridge:
+     async def _http(self, method, path, auth, body=None):
+         root = (self.credentials.get("api_url_v2") or "https://api.muse.ai").rstrip("/")
+         result = json.loads(await asyncio.to_thread(self.network.http, method, root + path,
+-            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.2"}),
++            compact({"Authorization": auth, "X-API-Version": API_VERSION, "User-Agent": "MusePassport/1.0.9"}),
+             compact(body) if body is not None else ""))
+         try:
+             payload = json.loads(result["body"])
+diff --git a/android/app/src/main/python/reply_cache.py b/android/app/src/main/python/reply_cache.py
+index 8c37524..afc50e1 100644
+--- a/android/app/src/main/python/reply_cache.py
++++ b/android/app/src/main/python/reply_cache.py
+@@ -1,10 +1,54 @@
+ """Bounded per-connection reply cache from Muse's public NDJSON subscription."""
+ import json
++import re
+ from collections import OrderedDict
+ from urllib.parse import urlsplit, parse_qs
+ 
+ 
+ TEXT_LIMIT = 64 * 1024  # full text remains on the phone, not on the ESP32
++CAPTION_PREVIEW = 768   # reply bytes sent to the Passport caption (mirror row)
++CAPTION_LIMIT = 1000    # firmware chat-row text is 1024 bytes including NUL
++
++
++def _image_link(text):
++    """First picture URL in a reply: ![alt](url), <img src=...> or a bare link."""
++    for match in re.finditer(r'!\[[^\]]*\]\(\s*<?(https?://[^\s)>\'"]+)', text):
++        return match.group(1)
++    match = re.search(r'<img\b[^>]*\bsrc=[\'"]?(https?://[^\s\'"<>]+)', text, re.I)
++    if match:
++        return match.group(1)
++    for match in re.finditer(r'https?://[^\s)>\'"]+', text):
++        url = match.group(0)
++        if re.search(r'\.(?:jpe?g|png|webp|gif|bmp)(?:[?#]|$)', url, re.I):
++            return url
++    return None
++
++
++def _row_image(row):
++    if row["event_name"] != "message.assistant" or not row["display_text_ready"]:
++        return None
++    return _image_link(row.get("reader_text", row["display_text"]))
++
++
++def caption_text(text):
++    """Caption bytes for the Passport, keeping the reply's picture link.
++
++    Muse often ends a reply with ![alt](url); the firmware only reads the
++    caption, so a picture link past the preview budget used to be dropped and
++    the Passport never saw it."""
++    raw = text.encode('utf-8')
++    if len(raw) <= CAPTION_PREVIEW:
++        return text
++    cut = raw[:CAPTION_PREVIEW].decode('utf-8', errors='ignore')
++    link = _image_link(text)
++    if not link or link in cut:
++        return cut
++    suffix = "\n![img](%s)" % link
++    size = len(suffix.encode('utf-8'))
++    if size >= CAPTION_LIMIT:
++        return cut  # a cut-off URL is useless; the row's image flag still works
++    head = raw[:min(CAPTION_PREVIEW, CAPTION_LIMIT - size)].decode('utf-8', errors='ignore')
++    return head + suffix
+ 
+ 
+ class ReplyCache:
+@@ -102,15 +146,26 @@ class ReplyCache:
+                 row = self.rows.get(identifier, {})
+                 self.diagnostic(event, len(row.get("display_text", "")), bool(parent in self.note_ids), len(self.note_ids))
+ 
+-    def speech_text(self, note, message):
+-        if not note or note != self.note_id:
+-            return None
++    def _related(self, note):
++        """Assistant messages belonging to `note`, or to the device's turn."""
+         related = set(self.note_ids)
++        if note:
++            related.add(note)
+         for _ in self.rows:
+             for row in self.rows.values():
+                 if row["event_name"] == "message.assistant" and (
+                         not row["reply_to_message_id"] or row["reply_to_message_id"] in related):
+                     related.add(row["message_id"])
++        return related
++
++    def _anchor(self, note):
++        """`note` is the device turn's note, or a cached message (phone mirror)."""
++        return bool(note) and (note == self.note_id or note in self.rows)
++
++    def speech_text(self, note, message):
++        if not self._anchor(note):
++            return None
++        related = self._related(note)
+         row = self.rows.get(message)
+         if message not in related or not row or row["event_name"] != "message.assistant" or not row["display_text_ready"]:
+             return None
+@@ -118,6 +173,8 @@ class ReplyCache:
+ 
+     def page(self, path):
+         query = parse_qs(urlsplit(path).query)
++        # v5 idle watcher: mirror the phone's conversation, not only this turn.
++        mirror = query.get("mirror") == ["1"]
+         if "after_seq" not in query:
+             # Mark the start of this turn, rather than a user event which can
+             # arrive before the upload ACK and the firmware's first poll.
+@@ -127,42 +184,50 @@ class ReplyCache:
+             rows = []
+             # Assistant replies can form chains, and ACK may name both the
+             # uploaded note and the message it replies to (upstream SDK).
+-            related = set(self.note_ids)
+-            for _ in range(len(self.rows)):
+-                for value in self.rows.values():
+-                    if value["event_name"] == "message.assistant" and (not value["reply_to_message_id"] or value["reply_to_message_id"] in related):
+-                        related.add(value["message_id"])
++            related = self._related("")
+             for row in self.rows.values():
+                 own_user = row["event_name"] == "message.user" and row["message_id"] in self.note_ids
+                 parent = row["reply_to_message_id"]
+                 own_reply = row["event_name"] == "message.assistant" and self.note_id and (
+                     parent in self.note_ids or parent in related or not parent)
+-                if row["seq"] > after and (own_user or own_reply):
++                mirrored = mirror and row["event_name"] == "message.assistant" and (
++                    row["display_text_ready"] or row["display_text"])
++                if row["seq"] > after and (own_user or own_reply or mirrored):
+                     visible = {k: v for k, v in row.items() if k not in ("finished", "reader_text", "truncated")}
+                     if query.get("caption") == ["1"]:
+-                        visible["display_text"] = visible["display_text"].encode()[:768].decode("utf-8", errors="ignore")
++                        visible["display_text"] = caption_text(visible["display_text"])
++                        # The device names the picture by seq; its URL stays here.
++                        visible["image"] = _row_image(row) is not None
+                     if own_reply:
+                         visible["reply_to_message_id"] = self.note_id
+                     elif own_user:
+                         visible["message_id"] = self.note_id
++                    elif mirrored:
++                        # Self-anchored: the device uses message_id as its note
++                        # for speech and reader requests. The phone's own parent
++                        # row may never have reached this cache.
++                        visible["reply_to_message_id"] = row["message_id"]
+                     rows = [visible]
+                     break
+         return json.dumps({"ok": True, "result": {"chat_events": rows, "agent_busy": self.agent_busy}},
+                           ensure_ascii=False, separators=(",", ":")).encode()
+ 
++    def image_url(self, seq):
++        for row in self.rows.values():
++            if row["seq"] == seq:
++                return _row_image(row)
++        return None
++
+     def reader_page(self, path):
+         """Local BLE reader endpoint. Never forwarded to the Muse VM."""
+         query = parse_qs(urlsplit(path).query)
+-        if query.get("note", [""])[0] != self.note_id or not self.note_id:
++        note = query.get("note", [""])[0]
++        if not self._anchor(note):
+             return b'{"ok":false}'
++        anchor = self.note_ids | {note}
+         cols = max(1, min(12, int(query.get("cols", [12])[0])))
+         lines = max(1, min(7, int(query.get("lines", [6])[0])))
+-        related = set(self.note_ids)
+-        for _ in range(len(self.rows)):
+-            for row in self.rows.values():
+-                if row["event_name"] == "message.assistant" and (
+-                    not row["reply_to_message_id"] or row["reply_to_message_id"] in related):
+-                    related.add(row["message_id"])
++        related = self._related(note)
+         users = []
+         replies = []
+         reply_starts = {}
+@@ -171,7 +236,7 @@ class ReplyCache:
+         ready = True
+         for identifier, row in self.rows.items():
+             text = row.get("reader_text", row["display_text"])
+-            if row["event_name"] == "message.user" and identifier in self.note_ids:
++            if row["event_name"] == "message.user" and identifier in anchor:
+                 text = text.split("\n[file:", 1)[0].strip()
+                 if text and text != "[Voice note]":
+                     users.append(text)
+diff --git a/android/tests/test_backend.py b/android/tests/test_backend.py
+index 1561733..2177b23 100644
+--- a/android/tests/test_backend.py
++++ b/android/tests/test_backend.py
+@@ -216,6 +216,54 @@ class BackendTest(unittest.TestCase):
+         self.assertTrue(net.refreshed)
+         self.assertEqual(bridge.credentials['refresh_token'], 'new-refresh')
+ 
++    def test_picture_is_pulled_in_chunks_without_blocking_other_requests(self):
++        bridge, cb, net = self.start()
++        release, downloads = threading.Event(), []
++        jpeg = bytes(range(256)) * 12   # exactly two 1536-byte chunks
++        def download(url):
++            downloads.append(url)
++            release.wait(5)
++            return jpeg
++        cb.replyImage = download
++        cb.replySpeech = lambda *args: cb.messages.put((13, 0, args[1]))
++        url = 'https://cdn.example/p.webp?sig=' + 'a' * 900
++        event = {"type": "event", "event": "message.assistant", "payload": {"message_id": "pic",
++                 "display_text": "看图 ![x](%s)" % url}}
++        bridge.loop.call_soon_threadsafe(bridge.session.cache.feed, json.dumps(event).encode() + b'\n')
++        def get(identifier, path):
++            bridge.feed(OPEN, identifier, json.dumps({"verb": "GET", "path": path, "end": True}).encode())
++        get(2, '/chat/history?limit=1&after_seq=0&caption=1&mirror=1')
++        row = json.loads(cb.wait(RESPONSE, 2)[3:])['result']['chat_events'][0]
++        self.assertIs(row['image'], True)
++        path = '/passport/image?id=%d&off=%%d&n=1536' % row['seq']
++        get(3, path % 0)
++        # The download hangs: polling and speech must still be served.
++        get(4, '/chat/history?limit=1&after_seq=9')
++        cb.wait(RESPONSE, 4)
++        bridge.feed(13, 0, json.dumps({"session": 1, "limit": 8, "note": "pic", "message": "pic"}).encode())
++        self.assertIn('看图', cb.wait(13))
++        release.set()
++        self.assertEqual(cb.wait(RESPONSE, 3), struct.pack('<hB', 200, 1) + jpeg[:1536])
++        for identifier, offset, expected in ((5, 1536, jpeg[1536:]), (6, 3072, b'')):
++            get(identifier, path % offset)
++            self.assertEqual(cb.wait(RESPONSE, identifier), struct.pack('<hB', 200, 1) + expected)
++        self.assertEqual(downloads, [url])
++        get(7, '/passport/image?id=99&off=0&n=1536')
++        self.assertEqual(cb.wait(RESPONSE, 7), struct.pack('<hB', 404, 1))
++
++    def test_failed_picture_download_is_retried(self):
++        bridge, cb, net = self.start()
++        answers = [None, OSError("offline"), b'jpeg']
++        def download(url):
++            answer = answers.pop(0)
++            if isinstance(answer, Exception):
++                raise answer
++            return answer
++        cb.replyImage = download
++        for identifier, expected in ((2, (404, b'')), (3, (404, b'')), (4, (200, b'jpeg'))):
++            bridge.feed(OPEN, identifier, b'{"verb":"GET","path":"/passport/image?u=https%3A%2F%2Fx%2Fa.jpg","end":true}')
++            self.assertEqual(cb.wait(RESPONSE, identifier), struct.pack('<hB', expected[0], 1) + expected[1])
++
+     def test_disallowed_path_fails_closed(self):
+         bridge, cb, net = self.start()
+         bridge.feed(OPEN, 9, b'{"verb":"GET","path":"/private/unsupported","end":true}')
+diff --git a/android/tests/test_firmware_reply.py b/android/tests/test_firmware_reply.py
+index 83057a7..79e43a9 100644
+--- a/android/tests/test_firmware_reply.py
++++ b/android/tests/test_firmware_reply.py
+@@ -14,8 +14,8 @@ class FirmwareReplyTest(unittest.TestCase):
+         cache=ReplyCache();cache.begin();cache.note('voice-note')
+         cache.feed(json.dumps({'type':'event','event':'delta.message_done','payload':{
+             'message_id':'assistant-msg','reply_to_message_id':'assistant-msg',
+-            'display_text':'你好，已经收到你的消息。'}},ensure_ascii=False).encode()+b'\n')
+-        page=cache.page('/chat/history?after_seq=1')
++            'display_text':'你好，已经收到你的消息。![图](https://x/cat.png)'}},ensure_ascii=False).encode()+b'\n')
++        page=cache.page('/chat/history?after_seq=1&caption=1')
+         source=(ROOT/'esp32/components/muse/muse_chat_link.c').read_text()
+         row=source[source.index('typedef struct {',source.index('/* The one row')):source.index('enum { RX_NOTE')]
+         parser=source[source.index('typedef struct {',source.index('/* ---- History pages')):source.index('/* A page in one frame')]
+@@ -31,6 +31,7 @@ int main(void) {
+  if(!parse_page(input,n,&r))return 1;
+  if(!r.found || !r.ready || strcmp(r.event,"message.assistant"))return 2;
+  if(strcmp(r.reply_to,"voice-note"))return 3;
++ if(!r.image)return 4;
+  fwrite(r.text,1,strlen(r.text),stdout);return 0;
+ }
+ '''
+@@ -40,4 +41,4 @@ int main(void) {
+             self.assertEqual(result.returncode,0,result.stderr)
+             result=subprocess.run([str(binary)],input=page,capture_output=True)
+             self.assertEqual(result.returncode,0,result.stderr)
+-            self.assertEqual(result.stdout.decode(),'你好，已经收到你的消息。')
++            self.assertTrue(result.stdout.decode().startswith('你好，已经收到你的消息。'))
+diff --git a/android/tests/test_reply_cache.py b/android/tests/test_reply_cache.py
+index 9a0c093..9c331c6 100644
+--- a/android/tests/test_reply_cache.py
++++ b/android/tests/test_reply_cache.py
+@@ -41,6 +41,69 @@ class ReplyCacheTest(unittest.TestCase):
+             c.feed(b'x'*(1024*1024+1))
+ 
+ 
++class MirrorTest(unittest.TestCase):
++    """v5: the device idle watcher mirrors the phone's conversation."""
++
++    def test_legacy_filter_kept_without_mirror_flag(self):
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('message.user',message_id='phone-user',display_text='手机发的'))
++        c.feed(event('message.assistant',message_id='phone-reply',reply_to_message_id='phone-user',display_text='手机回复'))
++        self.assertEqual(json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'],[])
++
++    def test_mirror_serves_phone_reply_and_anchors(self):
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('message.user',message_id='phone-user',display_text='手机发的'))
++        c.feed(event('message.assistant',message_id='phone-reply',reply_to_message_id='phone-user',display_text='小猫来了 ![cat](https://x/cat.jpg)'))
++        rows=json.loads(c.page('/chat/history?after_seq=1&caption=1&mirror=1'))['result']['chat_events']
++        self.assertEqual(len(rows),1)
++        self.assertEqual(rows[0]['message_id'],'phone-reply')
++        # Always self-anchored so TTS works even if the phone's user row never reached the cache.
++        self.assertEqual(rows[0]['reply_to_message_id'],'phone-reply')
++        self.assertTrue(rows[0]['display_text_ready'])
++        self.assertIn('cat.jpg',rows[0]['display_text'])
++        # The device asks speech with note = reply_to (its own message id) and the reader with the same anchor.
++        self.assertIn('小猫来了',c.speech_text('phone-reply','phone-reply'))
++        page=json.loads(c.reader_page('/passport/reader?note=phone-reply&page=0&cols=12&lines=6'))
++        self.assertTrue(page['ok'])
++        self.assertIn('小猫来了',page['text'])
++        # offset lookup from speech follow uses message + offset
++        off=json.loads(c.reader_page('/passport/reader?note=phone-reply&page=0&cols=12&lines=6&message=phone-reply&offset=0'))
++        self.assertTrue(off['ok'])
++        self.assertIn('小猫来了',off['text'])
++        # An unknown parent row must not break the anchor.
++        d=ReplyCache();d.feed(event('message.assistant',message_id='r9',reply_to_message_id='lost-user',display_text='仍然可读'))
++        row=json.loads(d.page('/chat/history?after_seq=0&mirror=1'))['result']['chat_events'][0]
++        self.assertEqual(row['reply_to_message_id'],'r9')
++        self.assertEqual(d.speech_text('r9','r9'),'仍然可读')
++
++    def test_mirror_waits_for_streamed_text_then_serves(self):
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('delta.text_append',message_id='r',text='小猫',parent_message_id='u'))
++        rows=json.loads(c.page('/chat/history?after_seq=1&mirror=1'))['result']['chat_events']
++        self.assertEqual(rows[0]['message_id'],'r')
++        self.assertFalse(rows[0]['display_text_ready'])
++        c.feed(event('delta.message_done',message_id='r',parent_message_id='u',display_text='小猫来了'))
++        rows=json.loads(c.page('/chat/history?after_seq=1&mirror=1'))['result']['chat_events']
++        self.assertTrue(rows[0]['display_text_ready'])
++        self.assertEqual(rows[0]['display_text'],'小猫来了')
++
++    def test_mirror_orphan_reply_works_with_and_without_device_note(self):
++        # With a device note the legacy own-reply rewrite anchors it to that note.
++        c=ReplyCache();c.begin();c.note('note')
++        c.feed(event('message.assistant',message_id='orphan',reply_to_message_id='orphan',display_text='孤儿的回复'))
++        row=json.loads(c.page('/chat/history?after_seq=1&mirror=1'))['result']['chat_events'][0]
++        self.assertEqual(row['reply_to_message_id'],'note')
++        self.assertEqual(c.speech_text('note','orphan'),'孤儿的回复')
++        self.assertTrue(json.loads(c.reader_page('/passport/reader?note=note&page=0'))['ok'])
++        # On a fresh bridge (no device turn yet) it anchors to its own message id.
++        f=ReplyCache()
++        f.feed(event('message.assistant',message_id='orphan2',reply_to_message_id='orphan2',display_text='孤儿二号'))
++        row=json.loads(f.page('/chat/history?after_seq=0&mirror=1'))['result']['chat_events'][0]
++        self.assertEqual(row['reply_to_message_id'],'orphan2')
++        self.assertEqual(f.speech_text('orphan2','orphan2'),'孤儿二号')
++        self.assertTrue(json.loads(f.reader_page('/passport/reader?note=orphan2&page=0'))['ok'])
++
++
+ if __name__ == '__main__':
+     unittest.main()
+ 
+@@ -112,3 +175,51 @@ class AgentBusyTest(unittest.TestCase):
+         cache.feed(event('task.status',status='running'));self.assertTrue(busy())
+         cache.feed(event('task.status',status='failed'));self.assertFalse(busy())
+         cache.feed(event('task.status',status='running'));cache.begin();self.assertFalse(busy())
++
++
++class CaptionPictureTest(unittest.TestCase):
++    """The firmware finds reply pictures only inside the caption text."""
++
++    def test_long_reply_keeps_picture_link_inside_caption(self):
++        c=ReplyCache();c.begin();c.note('note')
++        text='长回复文本'*450+'\n![猫](https://cdn.example/cat.jpg)'
++        c.feed(event('message.assistant',message_id='long',reply_to_message_id='note',display_text=text))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertIn('https://cdn.example/cat.jpg',row['display_text'])
++        self.assertLessEqual(len(row['display_text'].encode('utf-8')),1000)
++        self.assertTrue(row['display_text'].startswith('长回复文本'))
++
++    def test_short_reply_untouched(self):
++        c=ReplyCache();c.begin();c.note('note')
++        text='看这张 ![猫](https://x/cat.jpg)'
++        c.feed(event('message.assistant',message_id='s',reply_to_message_id='note',display_text=text))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertEqual(row['display_text'],text)
++
++    def test_link_already_in_preview_not_duplicated(self):
++        c=ReplyCache();c.begin();c.note('note')
++        text='![猫](https://x/cat.jpg) '+'尾巴'*500
++        c.feed(event('message.assistant',message_id='t',reply_to_message_id='note',display_text=text))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertEqual(row['display_text'].count('cat.jpg'),1)
++
++    def test_img_tag_and_bare_link_also_preserved(self):
++        from reply_cache import caption_text
++        long='正文'*600
++        self.assertIn('![img](https://x/a.webp)',caption_text(long+'<img src="https://x/a.webp">'))
++        self.assertIn('https://x/b.png',caption_text(long+' https://x/b.png'))
++        self.assertNotIn('https://x/noimage',caption_text(long+' https://x/noimage'))
++
++    def test_row_flags_picture_and_resolves_long_url_by_seq(self):
++        c=ReplyCache();c.begin();c.note('note')
++        url='https://cdn.example/p.webp?sig='+'a'*1500
++        c.feed(event('message.assistant',message_id='l',reply_to_message_id='note',display_text='看图 ![x]('+url+')'))
++        c.feed(event('message.assistant',message_id='p',reply_to_message_id='note',display_text='没有图'))
++        row=json.loads(c.page('/chat/history?after_seq=1&caption=1'))['result']['chat_events'][0]
++        self.assertIs(row['image'],True)
++        self.assertEqual(c.image_url(row['seq']),url)
++        self.assertTrue(row['display_text'].startswith('看图'))
++        row=json.loads(c.page('/chat/history?after_seq=%d&caption=1' % row['seq']))['result']['chat_events'][0]
++        self.assertIs(row['image'],False)
++        self.assertIsNone(c.image_url(row['seq']))
++        self.assertIsNone(c.image_url(99))
+diff --git a/android/tests/test_system_tts.py b/android/tests/test_system_tts.py
+index 26bd344..0a30ddf 100644
+--- a/android/tests/test_system_tts.py
++++ b/android/tests/test_system_tts.py
+@@ -37,7 +37,8 @@ class Voice {
+     Set<String> getFeatures(){return missing?Set.of("notInstalled"):Set.of();}
+ }
+ class TextToSpeech {
+-    static final int SUCCESS=0;
++    static final int SUCCESS=0, LANG_AVAILABLE=0;
++    static boolean speaksChinese;
+     static class Engine {static final String KEY_FEATURE_NOT_INSTALLED="notInstalled";}
+     static Set<Voice> available=Set.of(new Voice(false,false));
+     static int created,closed;
+@@ -48,6 +49,7 @@ class TextToSpeech {
+     void setOnUtteranceProgressListener(UtteranceProgressListener l){listener=l;}
+     Set<Voice> getVoices(){return connected&&!failConnection?available:null;}
+     int setVoice(Voice voice){return connected?SUCCESS:-1;}
++    int setLanguage(Locale locale){return connected&&!failConnection&&speaksChinese&&"zh".equals(locale.getLanguage())?LANG_AVAILABLE:-2;}
+     String getDefaultEngine(){return "test.engine";}
+     void shutdown(){closed++;connected=false;}
+     void stop(){}
+@@ -83,6 +85,10 @@ class SpeechEngine {
+             TextToSpeech.available=Set.of(new Voice(true,false),new Voice(false,true));engine.awaitCheck();
+             require(systemVoice==SystemVoice.MISSING,"network/uninstalled voice selected as offline");
+             require(TextToSpeech.created==3,"missing voice data must not cause rebind loop");
++            try{engine.systemPCM("正文。");throw new AssertionError("engine without Chinese accepted");}catch(IOException expected){}
++            TextToSpeech.speaksChinese=true;
++            require(Arrays.equals(engine.systemPCM("正文。"),new short[]{1,2}),"Chinese engine without a listed voice stayed silent");
++            TextToSpeech.speaksChinese=false;
+             TextToSpeech.failConnection=true;engine.awaitCheck();
+             require(systemVoice==SystemVoice.UNAVAILABLE,"connection failure mislabeled missing data");
+             require(TextToSpeech.created==4,"failed connection must retry only once");
