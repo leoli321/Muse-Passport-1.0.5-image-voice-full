@@ -40,7 +40,7 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 
 源码：`patch/reply-image-v8.patch`（固件）和 `patch/android-1.0.9.patch`（App），都是相对上游 `664f5c2` 的累计改动。
 
-## App 1.0.10-diag（音频诊断版，临时使用）
+## App 1.0.10-diag2（音频诊断版，临时使用）
 
 用来确认 Muse 以什么格式发送语音和音频，**还不能播放这些音频**，其余功能与 1.0.9 相同，固件继续用 v8。可直接覆盖安装 1.0.9。
 
@@ -49,7 +49,7 @@ FoloToy AI Passport（ESP32-C3，8 MB Flash，240×320 ST7789，ES8311 音频）
 
 结果只含字段名、类型和长度，不含聊天内容、完整链接和密钥；记录只存在内存里，不会自动上传。
 
-`Muse-Passport-1.0.10-diag-debug.apk`（versionCode 14）：22,813,823 字节，SHA-256 `C2C7476C225B59933393C914C06BAF174D0E9D3E92A6EE5349B20A26C95B6E89`。源码：`patch/android-1.0.10-diag.patch`（相对上游 `664f5c2` 的累计改动）。
+`Muse-Passport-1.0.10-diag2-debug.apk`（versionCode 15）：22,728,242 字节，SHA-256 `901EC182F8827EB4FA8F8DF8BFF842DE06084BCEE8C7D2EAFA174C96D33AA49F`。源码：`patch/android-1.0.10-diag.patch`（相对上游 `664f5c2` 的累计改动）。
 
 ## v6 + App 1.0.7 解决的两个问题
 

@@ -1,5 +1,5 @@
 diff --git a/android/app/build.gradle b/android/app/build.gradle
-index adaeadd..e37bd38 100644
+index adaeadd..ec60cb0 100644
 --- a/android/app/build.gradle
 +++ b/android/app/build.gradle
 @@ -11,8 +11,8 @@ android {
@@ -8,8 +8,8 @@ index adaeadd..e37bd38 100644
          targetSdk 35
 -        versionCode 9
 -        versionName '1.0.5'
-+        versionCode 14
-+        versionName '1.0.10-diag'
++        versionCode 15
++        versionName '1.0.10-diag2'
          ndk { abiFilters 'arm64-v8a' }
          externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
      }
@@ -247,10 +247,10 @@ index d7f6a01..a411577 100644
          stop();Run run=new Run(id,limit,sender);run.follow=follow;current=run;
 diff --git a/android/app/src/main/python/message_shape.py b/android/app/src/main/python/message_shape.py
 new file mode 100644
-index 0000000..11089ed
+index 0000000..ebacb59
 --- /dev/null
 +++ b/android/app/src/main/python/message_shape.py
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,137 @@
 +"""Describe Muse events by structure only, to learn how audio is delivered.
 +
 +Message text, IDs, tokens and full links never leave this module: strings are
@@ -266,8 +266,10 @@ index 0000000..11089ed
 +LIMIT = 40
 +TYPE_KEYS = {"type", "kind", "event", "mime", "mime_type", "mimetype", "content_type", "media_type",
 +             "format", "codec", "encoding", "modality", "output_modality", "role", "status"}
-+_TYPE = re.compile(r"[a-z][a-z_.+-]{0,30}(?:/[a-z0-9][a-z0-9_.+-]{0,30})?\Z", re.I)
-+_KEY = re.compile(r"[A-Za-z_][A-Za-z_]{0,39}\Z")
++# Digits usually mean an ID, so only known names such as mp3 or data_base64 may have them.
++_TYPE = re.compile(r"(?:[a-z][a-z_.+-]{0,30}(?:/[a-z0-9][a-z0-9_.+-]{0,30})?|mp[34]|m4a|m3u8|base64|pcm[a-z0-9_]{0,12}"
++                   r"|(?:opus|aac|wav|mp3)_[0-9]{1,6}(?:_[0-9]{1,6})?)\Z", re.I)
++_KEY = re.compile(r"(?=.{1,40}\Z)(?:[A-Za-z_]|(?<![A-Za-z0-9])(?:mp[34]|m4a|m3u8)(?![A-Za-z0-9])|(?<=[Bb]ase)64|(?<=[Bb])64)+\Z")
 +_LINK = re.compile(r"https?://[^\s\"'<>)\]]+", re.I)
 +_EXTENSIONS = {"mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "webm", "mp4", "amr", "m3u8",
 +               "jpg", "jpeg", "png", "webp", "gif", "pdf", "html"}
@@ -791,10 +793,10 @@ index 83057a7..79e43a9 100644
 +            self.assertTrue(result.stdout.decode().startswith('你好，已经收到你的消息。'))
 diff --git a/android/tests/test_message_shape.py b/android/tests/test_message_shape.py
 new file mode 100644
-index 0000000..4e0f446
+index 0000000..fd76bd3
 --- /dev/null
 +++ b/android/tests/test_message_shape.py
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,55 @@
 +import base64
 +import json
 +import unittest
@@ -816,10 +818,18 @@ index 0000000..4e0f446
 +                             "filename": secret + ".mp3", "data_base64": base64.b64encode(b'ID3' + bytes(200)).decode()}]}}
 +        text = shape(item)
 +        for visible in ("message.assistant", "attachments: [1 项", "mime_type: audio/mpeg", "https://….mp3 带参数",
-+                        "https://…(无扩展名) 带参数", "编码数据(272 mp3)", "<键>: 数字"):
++                        "https://…(无扩展名) 带参数", "data_base64: 编码数据(272 mp3)", "<键>: 数字"):
 +            self.assertIn(visible, text)
 +        for hidden in (secret, secret.lower(), "私密", "example", "sig="):
 +            self.assertNotIn(hidden, text)
++
++    def test_audio_names_with_digits_stay_readable(self):
++        for key in ("data_base64", "audioBase64", "audio_b64", "mp3", "mp3_url", "m4a_url"):
++            self.assertIn(key + ": ", shape({key: "x"}))
++        for value in ("mp3", "mp4", "m4a", "pcm16", "pcm_s16le", "opus_48000", "mp3_44100_128", "audio/mp3"):
++            self.assertIn("format: " + value, shape({"format": value}))
++        for identifier in ("msg_9f3a21", "a1b2c3", "user123", "f47ac10b"):
++            self.assertNotIn(identifier, shape({identifier: 1, "type": identifier}))
 +
 +    def test_repeats_are_counted_and_log_is_bounded(self):
 +        log = ShapeLog()
