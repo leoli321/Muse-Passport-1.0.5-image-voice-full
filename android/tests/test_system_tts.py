@@ -37,7 +37,9 @@ class Voice {
     Set<String> getFeatures(){return missing?Set.of("notInstalled"):Set.of();}
 }
 class TextToSpeech {
-    static final int SUCCESS=0;
+    static final int SUCCESS=0, LANG_AVAILABLE=0;
+    static boolean speaksChinese;
+    static Voice chosen;
     static class Engine {static final String KEY_FEATURE_NOT_INSTALLED="notInstalled";}
     static Set<Voice> available=Set.of(new Voice(false,false));
     static int created,closed;
@@ -48,6 +50,8 @@ class TextToSpeech {
     void setOnUtteranceProgressListener(UtteranceProgressListener l){listener=l;}
     Set<Voice> getVoices(){return connected&&!failConnection?available:null;}
     int setVoice(Voice voice){return connected?SUCCESS:-1;}
+    int setLanguage(Locale locale){return connected&&!failConnection&&speaksChinese&&"zh".equals(locale.getLanguage())?LANG_AVAILABLE:-2;}
+    Voice getVoice(){return chosen;}
     String getDefaultEngine(){return "test.engine";}
     void shutdown(){closed++;connected=false;}
     void stop(){}
@@ -83,6 +87,17 @@ class SpeechEngine {
             TextToSpeech.available=Set.of(new Voice(true,false),new Voice(false,true));engine.awaitCheck();
             require(systemVoice==SystemVoice.MISSING,"network/uninstalled voice selected as offline");
             require(TextToSpeech.created==3,"missing voice data must not cause rebind loop");
+            try{engine.systemPCM("正文。");throw new AssertionError("engine without Chinese accepted");}catch(IOException expected){}
+            TextToSpeech.speaksChinese=true;
+            for(Voice refused:new Voice[]{null,new Voice(true,false),new Voice(false,true)}){
+                TextToSpeech.chosen=refused;engine.awaitCheck();
+                require(systemVoice==SystemVoice.MISSING,"fallback offered a voice that is not known to be offline");
+                try{engine.systemPCM("正文。");throw new AssertionError("reply text may leave the phone");}catch(IOException expected){}
+            }
+            TextToSpeech.chosen=new Voice(false,false);engine.awaitCheck();
+            require(systemVoice==SystemVoice.READY,"preview disabled although the fallback voice works");
+            require(Arrays.equals(engine.systemPCM("正文。"),new short[]{1,2}),"Chinese engine without a listed voice stayed silent");
+            TextToSpeech.speaksChinese=false;
             TextToSpeech.failConnection=true;engine.awaitCheck();
             require(systemVoice==SystemVoice.UNAVAILABLE,"connection failure mislabeled missing data");
             require(TextToSpeech.created==4,"failed connection must retry only once");

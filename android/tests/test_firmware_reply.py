@@ -14,8 +14,8 @@ class FirmwareReplyTest(unittest.TestCase):
         cache=ReplyCache();cache.begin();cache.note('voice-note')
         cache.feed(json.dumps({'type':'event','event':'delta.message_done','payload':{
             'message_id':'assistant-msg','reply_to_message_id':'assistant-msg',
-            'display_text':'你好，已经收到你的消息。'}},ensure_ascii=False).encode()+b'\n')
-        page=cache.page('/chat/history?after_seq=1')
+            'display_text':'你好，已经收到你的消息。![图](https://x/cat.png)'}},ensure_ascii=False).encode()+b'\n')
+        page=cache.page('/chat/history?after_seq=1&caption=1')
         source=(ROOT/'esp32/components/muse/muse_chat_link.c').read_text()
         row=source[source.index('typedef struct {',source.index('/* The one row')):source.index('enum { RX_NOTE')]
         parser=source[source.index('typedef struct {',source.index('/* ---- History pages')):source.index('/* A page in one frame')]
@@ -31,6 +31,7 @@ int main(void) {
  if(!parse_page(input,n,&r))return 1;
  if(!r.found || !r.ready || strcmp(r.event,"message.assistant"))return 2;
  if(strcmp(r.reply_to,"voice-note"))return 3;
+ if(!r.image)return 4;
  fwrite(r.text,1,strlen(r.text),stdout);return 0;
 }
 '''
@@ -40,4 +41,4 @@ int main(void) {
             self.assertEqual(result.returncode,0,result.stderr)
             result=subprocess.run([str(binary)],input=page,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(result.stdout.decode(),'你好，已经收到你的消息。')
+            self.assertTrue(result.stdout.decode().startswith('你好，已经收到你的消息。'))

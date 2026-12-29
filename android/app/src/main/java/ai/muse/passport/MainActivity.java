@@ -12,6 +12,8 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
 import java.util.*;
 
 /** A device companion: select Passport, connect, then talk on the device. */
@@ -20,6 +22,9 @@ public final class MainActivity extends Activity {
     private static final int INK=0xff251d35, MUTED=0xff786c87, PURPLE=0xff7551bf;
     private final Handler tick=new Handler(Looper.getMainLooper());
     private TextView state,deviceName,stateHint,settingsState;
+    private TextView xiaoStateText,xiaoSourcesText;
+    private Button targetMuse,targetXiao;
+    private CheckBox xiaoNews;
     private Button settings;
     private Button connect,disconnect,choose;
     private TextView speechState,speechSource,localVoiceState;
@@ -39,6 +44,12 @@ public final class MainActivity extends Activity {
         choose.setEnabled(!BridgeService.running);
         settingsState.setText(BridgeService.sdkSettingsStatus);
         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
+        boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
+        xiaoStateText.setText("小智状态："+BridgeService.xiaoState);
+        xiaoSourcesText.setText(BridgeService.xiaoSources.isEmpty()?"小智联网搜索：在下方勾选后生效":BridgeService.xiaoSources);
+        paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
+        boolean news=getSharedPreferences("passport_ai",0).getBoolean("news",false);
+        if(xiaoNews.isChecked()!=news)xiaoNews.setChecked(news);
         speechState.setText(SpeechEngine.status);
         speechState.setVisibility(SpeechEngine.status.isEmpty()?View.GONE:View.VISIBLE);
         speechSource.setText("当前朗读来源："+new SpeechSettings(MainActivity.this).sourceDescription());
@@ -67,6 +78,14 @@ public final class MainActivity extends Activity {
         LinearLayout c=new LinearLayout(this);c.setOrientation(LinearLayout.VERTICAL);c.setPadding(dp(20),dp(20),dp(20),dp(20));
         c.setBackground(background(Color.WHITE,24));add(box,c,top);return c;
     }
+    private void paintTarget(Button b,boolean active) {
+        b.setTextColor(active?Color.WHITE:PURPLE);
+        b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(active?PURPLE:0xffeee7f8));
+    }
+    private void chooseTarget(boolean xiao) {
+        getSharedPreferences("passport_ai",0).edit().putBoolean("xiaozhi",xiao).apply();
+        paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
+    }
     private Button button(String value,boolean primary) {
         Button b=new Button(this);b.setText(value);b.setAllCaps(false);b.setTextSize(16);
         b.setTextColor(primary?Color.WHITE:PURPLE);b.setMinHeight(dp(52));
@@ -89,7 +108,7 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("把 Muse 装进口袋",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 语音伴侣",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("让 Passport 通过蓝牙使用手机网络，随时与 Muse 对话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -97,6 +116,21 @@ public final class MainActivity extends Activity {
         stateHint=text("",14,MUTED,false);add(connection,stateHint,8);
         connect=button("连接 Passport",true);connect.setOnClickListener(v->prepare(true));add(connection,connect,20);
         disconnect=button("断开连接",false);disconnect.setOnClickListener(v->stopService(new Intent(this,BridgeService.class)));add(connection,disconnect,20);
+        LinearLayout xiaoCard=card(box,16);
+        add(xiaoCard,text("同时连接 Muse 和小智",18,INK,true),0);
+        add(xiaoCard,text("两路连接互不等待：Muse 凭据异常时小智仍可在线。每次按住 OK 的录音只发送给下面选中的服务，不会被两边重复接收。",14,MUTED,false),10);
+        add(xiaoCard,text("按住 OK 时使用",13,MUTED,true),14);
+        LinearLayout targets=new LinearLayout(this);targets.setOrientation(LinearLayout.HORIZONTAL);
+        targetMuse=button("Muse",false);targetMuse.setOnClickListener(v->chooseTarget(false));targets.addView(targetMuse,new LinearLayout.LayoutParams(0,dp(52),1));
+        targetXiao=button("小智官方",false);targetXiao.setOnClickListener(v->chooseTarget(true));
+        LinearLayout.LayoutParams xp=new LinearLayout.LayoutParams(0,dp(52),1);xp.leftMargin=dp(10);targets.addView(targetXiao,xp);
+        add(xiaoCard,targets,10);
+        xiaoStateText=text("小智状态：等待连接",14,INK,true);add(xiaoCard,xiaoStateText,14);
+        xiaoSourcesText=text("",13,MUTED,false);add(xiaoCard,xiaoSourcesText,6);
+        xiaoNews=new CheckBox(this);xiaoNews.setText("允许小智联网搜索（回复可能引用网络结果）");xiaoNews.setTextSize(14);xiaoNews.setTextColor(INK);
+        xiaoNews.setOnCheckedChangeListener((b,checked)->getSharedPreferences("passport_ai",0).edit().putBoolean("news",checked).apply());
+        add(xiaoCard,xiaoNews,10);
+        add(xiaoCard,text("选择“小智官方”后，首次说话会在本页显示绑定码；请到 xiaozhi.me 控制台添加这台 Passport。录音只会在手机与小智服务之间传输，不再同时交给 Muse。",13,MUTED,false),8);
         LinearLayout device=card(box,16);
         add(device,text("你的 Passport",13,MUTED,true),0);deviceName=text("",17,INK,true);add(device,deviceName,10);
         choose=button("选择设备",false);choose.setOnClickListener(v->prepare(false));add(device,choose,14);
@@ -104,7 +138,7 @@ public final class MainActivity extends Activity {
         settings=button("设备设置",false);settings.setOnClickListener(v->deviceSettings());add(device,settings,8);
         LinearLayout speech=card(box,16);
         add(speech,text("语音回复",18,INK,true),0);
-        add(speech,text("默认使用本机 TTS，将 Muse 的文字回复朗读到 Passport，无需云端账号，也不会为语音合成上传回复文字。",14,MUTED,false),10);
+        add(speech,text("默认使用本机 TTS，将 Muse 的文字回复朗读到 Passport，无需云端账号，也不会为语音合成上传回复文字。Muse 直接发来的语音和音频会播放原声。",14,MUTED,false),10);
         speechSource=text("",16,INK,true);add(speech,speechSource,12);
         localVoiceState=text("正在检查本机中文语音…",14,MUTED,false);add(speech,localVoiceState,10);
         downloadVoice=button("下载中文声包",false);downloadVoice.setVisibility(View.GONE);downloadVoice.setOnClickListener(v->downloadSystemVoice());add(speech,downloadVoice,8);
@@ -114,12 +148,32 @@ public final class MainActivity extends Activity {
         add(speech,text("云端未配置或未开启时使用本机 TTS；开播前失败也会回退本机。已开播后失败只停止本条，文字仍可阅读。",14,MUTED,false),10);
         speechState=text(SpeechEngine.status,14,MUTED,false);add(speech,speechState,10);
         add(speech,text("朗读开关和音量在 Passport 菜单中设置。播放中短按 OK 停止，按住 OK 开始新录音。",14,MUTED,false),10);
+        LinearLayout audio=card(box,16);
+        add(audio,text("图片和语音诊断",18,INK,true),0);
+        add(audio,text("如果图片没显示或语音没播放：点“清空记录”，让 Muse 再发一条，然后点“复制结果”发给开发者。结果包含最近一条语音的完整地址，拿到的人可能可以收听，请只发给信任的人；不含聊天文字和登录密钥。",14,MUTED,false),10);
+        Button clear=button("清空记录",false);clear.setOnClickListener(v->diagnostic("clear"));add(audio,clear,12);
+        Button copy=button("复制结果",false);copy.setOnClickListener(v->diagnostic("report"));add(audio,copy,8);
         LinearLayout guide=card(box,16);
         add(guide,text("开始对话",18,INK,true),0);
         add(guide,text("01  按住 OK 说话，松开发送\n02  短按上下键，阅读转录与回复\n03  长按下键，打开设备设置",15,INK,false),14);
         add(guide,text("首次使用先刷入配套固件，在本应用设备设置中保存 SDK token，再到 Muse App 完成账号与 Wi-Fi 初始化。日常对话使用手机网络。蓝牙配对请输入设备显示的六位数字。",14,MUTED,false),14);
-        TextView about=text("社区项目 · 1.0.2\n使用手机当前网络。网络受限时，请确保本应用可以连接 Muse。",12,MUTED,false);about.setGravity(Gravity.CENTER);add(box,about,24);
+        String appVersion="";try{appVersion=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(PackageManager.NameNotFoundException ignored){}if(appVersion==null)appVersion="";
+        TextView about=text("社区项目 · "+appVersion+"\n使用手机当前网络。网络受限时，请确保本应用可以连接 Muse。",12,MUTED,false);about.setGravity(Gravity.CENTER);add(box,about,24);
         setContentView(scroll);
+    }
+    private void diagnostic(String action) {
+        if(!Python.isStarted()){Toast.makeText(this,"请先连接 Passport",Toast.LENGTH_LONG).show();return;}
+        new Thread(()->{
+            PyObject result=Python.getInstance().getModule("message_shape").callAttr(action);
+            String shapes=result==null?"":result.toString();
+            String report=shapes.isEmpty()?"":"最近一次图片："+ReplyImage.result+"\n最近一次音频："+ReplyAudio.result+(ReplyAudio.link.isEmpty()?"":"\n最近一次语音地址："+ReplyAudio.link)+"\n音频记录：\n"+ReplyAudio.history()+"\n\n"+shapes;
+            runOnUiThread(()->{
+                if(action.equals("clear")){ReplyAudio.clear();Toast.makeText(this,"已清空，请让 Muse 重新发送",Toast.LENGTH_LONG).show();return;}
+                if(report.isEmpty()){Toast.makeText(this,"还没有收到 Muse 消息",Toast.LENGTH_LONG).show();return;}
+                ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Muse 诊断",report));
+                new AlertDialog.Builder(this).setTitle("已复制，可直接粘贴发送").setMessage(report).setPositiveButton("关闭",null).show();
+            });
+        },"AudioDiagnostic").start();
     }
     private void deviceSettings() {
         new AlertDialog.Builder(this).setTitle("设备设置")

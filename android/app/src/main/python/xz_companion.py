@@ -1,0 +1,893 @@
+"""Official XiaoZhi companion that runs independently from the Muse connection.
+
+The Passport firmware records one ADPCM stream and asks the phone to forward it
+either to Muse or to XiaoZhi.  This module owns the XiaoZhi side: it fetches the
+official endpoint configuration, keeps a WebSocket online independently of Muse,
+decodes the Passport recording, runs one XiaoZhi conversation turn, and exposes
+synthetic chat-history/reader pages so the Passport screen can display and read
+the reply through its normal speech path.
+
+Only a short-lived, local device id and client id are used.  No Muse tokens are
+read or sent here.
+"""
+import asyncio
+import hashlib
+import html as html_lib
+import json
+import re
+import struct
+import time
+import uuid
+from urllib.parse import parse_qs, quote_plus, urlsplit
+
+from audio_codec import INDEX, STEPS
+from reply_cache import TEXT_LIMIT, wrap_page_layout, wrap_pages
+
+PREFIX = "xz-"
+SITES = (
+    "https://api.tenclass.net/xiaozhi/ota/",
+    "https://api.xiaozhi.me/ota/",
+    "https://api.xiaozhi.me/xiaozhi/ota/",
+)
+APP_VERSION = "1.0.5"
+DEFAULT_CLIENT_VERSION = "1.0.33"
+MAX_SAMPLES = 16000 * 30
+SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+
+
+class XiaoError(Exception):
+    pass
+
+
+class XiaoBindError(XiaoError):
+    """The official service returned an activation code for this device."""
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def decode_adpcm(blocks, state):
+    """Decode Passport IMA-ADPCM blocks, preserving state across BLE chunks."""
+    out = bytearray()
+    position = 0
+    length = len(blocks)
+    while position < length:
+        if length - position < 9:
+            raise ValueError("Short audio header")
+        pred, index, count, sequence = struct.unpack_from("<hBHI", blocks, position)
+        position += 9
+        if (index > 88 or count == 0 or count > 320 or count % 2
+                or sequence != state["sequence"] or length - position < count // 2):
+            raise ValueError("Invalid audio block")
+        if state["samples"] + count > MAX_SAMPLES:
+            raise ValueError("Audio too long")
+        state["sequence"] += 1
+        state["samples"] += count
+        for packed in blocks[position:position + count // 2]:
+            for code in (packed & 15, packed >> 4):
+                step = STEPS[index]
+                diff = ((step >> 3) + (step if code & 4 else 0)
+                        + (step >> 1 if code & 2 else 0)
+                        + (step >> 2 if code & 1 else 0))
+                pred = max(-32768, min(32767, pred + (-diff if code & 8 else diff)))
+                index = max(0, min(88, index + INDEX[code & 7]))
+                out.extend(struct.pack("<h", pred))
+        position += count // 2
+    return bytes(out)
+
+
+def device_mac(value):
+    """XiaoZhi requires Device-Id and mac_address to be a real MAC.
+
+    Passport's credential id is ``hatch-link:<mac>``. Sending that raw makes
+    the OTA server answer 400 Invalid MAC address, so extract the MAC when it
+    is present and otherwise derive a stable locally-administered MAC.
+    """
+    raw = str(value or "").strip()
+    match = re.search(r"(?i)(?:^|[^0-9a-f])([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?:$|[^0-9a-f])", raw)
+    if match:
+        return match.group(1).lower()
+    digest = hashlib.sha256((raw or "muse-passport").encode("utf-8")).digest()
+    return "02:" + ":".join("%02x" % byte for byte in digest[:5])
+
+
+def identity_headers(device, client, version=DEFAULT_CLIENT_VERSION, token=None):
+    headers = {
+        "Device-Id": device or "",
+        "Client-Id": client or "",
+        "User-Agent": "MusePassport/" + version,
+        "Accept-Language": "zh-CN",
+    }
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    return headers
+
+
+def _strip_tags(value):
+    return html_lib.unescape(re.sub(r"<[^>]+>", "", value or "")).strip()
+
+
+def web_search(network, query, limit=4):
+    """Very small Bing HTML search used by the optional XiaoZhi search tool."""
+    query = (query or "").strip()
+    if not query:
+        return []
+    headers = {
+        "User-Agent": SEARCH_UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
+    }
+    result = json.loads(network.http(
+        "GET", "https://www.bing.com/search?q=" + quote_plus(query),
+        compact(headers), ""))
+    if int(result.get("status", 0)) != 200:
+        raise XiaoError("搜索服务返回 HTTP %d" % int(result.get("status", 0)))
+    body = result.get("body") or ""
+    items = []
+    for block in re.findall(r'<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>.*?</li>',
+                            body, re.S):
+        # Bing has used both <h2><a href> and <a href><h2> orders.
+        link = (re.search(r'<h2[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+                or re.search(r'<a[^>]+href="([^"]+)"[^>]*>.*?<h2[^>]*>(.*?)</h2>', block, re.S))
+        if not link:
+            continue
+        url = html_lib.unescape(link.group(1))
+        title = _strip_tags(link.group(2))
+        snippet = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+        text = _strip_tags(snippet.group(1)) if snippet else ""
+        if title and url.startswith(("http://", "https://")):
+            items.append({"title": title, "url": url, "snippet": text[:300]})
+        if len(items) >= limit:
+            break
+    return items
+
+
+def source_summary(items):
+    return "联网结果：" + "；".join(item.get("title", "") for item in items if item.get("title"))
+
+
+class XiaoClient:
+    """One persistent XiaoZhi WebSocket plus at most one conversation turn."""
+
+    def __init__(self, callbacks, network, connection_epoch=0,
+                 version=DEFAULT_CLIENT_VERSION):
+        self.callbacks = callbacks
+        self.network = network
+        self.connection_epoch = int(connection_epoch)
+        self.version = version
+        self.device = ""
+        self.client = ""
+        self.websocket_url = ""
+        self.token = ""
+        self.activation = ""
+        self.config_at = 0.0
+        self.channel = None
+        self.recv_task = None
+        self.closed_event = None
+        self.hello_event = None
+        self.session_id = ""
+        self.connect_lock = asyncio.Lock()
+        self.turn_lock = asyncio.Lock()
+        self.turn_queue = None
+        self.current_turn = None
+        self.finish_task = None
+        self.stopping = False
+        self.histories = {}
+        self.reply_texts = {}
+        self.last_error = ""
+
+    # ---- Java callback helpers -------------------------------------------
+    def available(self):
+        return (hasattr(self.callbacks, "xiaoOpen")
+                and hasattr(self.callbacks, "xiaoEnabled")
+                and hasattr(self.callbacks, "replyXiao"))
+
+    def attach(self, credentials):
+        credentials = credentials or {}
+        raw_device = str(credentials.get("device_id") or credentials.get("node_id")
+                         or "muse-passport")
+        self.device = device_mac(raw_device)
+        try:
+            self.client = str(self.callbacks.xiaoClient(raw_device) or "")
+        except Exception:
+            self.client = ""
+        if not self.client:
+            self.client = uuid.uuid5(uuid.NAMESPACE_URL,
+                                     "muse-passport:" + raw_device).hex
+        self.log("xiao identity raw=%s mac=%s client=%s" % (
+            raw_device[:48], self.device, self.client[:12]))
+
+    def enabled(self):
+        try:
+            return bool(self.callbacks.xiaoEnabled())
+        except Exception:
+            return False
+
+    def search_enabled(self):
+        try:
+            return bool(self.callbacks.xiaoSearch())
+        except Exception:
+            return False
+
+    def status(self, text):
+        try:
+            self.callbacks.xiaoStatus(str(text))
+        except Exception:
+            pass
+
+    def sources(self, text):
+        try:
+            self.callbacks.xiaoSources(str(text))
+        except Exception:
+            pass
+
+    def log(self, text):
+        try:
+            self.callbacks.bridgeLog(str(text))
+        except Exception:
+            pass
+
+    async def _send_event(self, event):
+        channel = self.channel
+        if channel is None:
+            return False
+        try:
+            return bool(await asyncio.to_thread(channel.sendText, compact(event)))
+        except Exception:
+            return False
+
+    # ---- Configuration and WebSocket lifetime ----------------------------
+    async def _load_config(self, force=False):
+        if not self.device:
+            raise XiaoError("小智缺少设备标识，请重新连接 Passport")
+        if (not force and self.websocket_url
+                and time.time() - self.config_at < 240):
+            return
+        if force:
+            self.websocket_url = ""
+            self.token = ""
+        self.status("正在获取小智配置…")
+        headers = identity_headers(self.device, self.client, self.version)
+        headers["Content-Type"] = "application/json"
+        body = compact({
+            "application": {
+                "name": "muse-passport",
+                "version": APP_VERSION,
+                "uuid": self.client,
+                "language": "zh-CN",
+            },
+            "board": {"type": "muse-passport"},
+            "mac_address": self.device,
+        })
+        last_error = None
+        for url in SITES:
+            host = urlsplit(url).hostname or url
+            try:
+                raw = await asyncio.to_thread(
+                    self.network.http, "POST", url, compact(headers), body)
+                result = json.loads(raw)
+            except Exception as error:
+                last_error = error
+                self.log("xiao ota %s transport=%s" % (host, str(error)[:100]))
+                continue
+            status = int(result.get("status", 0))
+            if status != 200:
+                detail = ""
+                try:
+                    parsed = json.loads(result.get("body") or "{}")
+                    if isinstance(parsed, dict):
+                        detail = str(parsed.get("error") or parsed.get("message") or "")[:80]
+                except Exception:
+                    pass
+                self.log("xiao ota %s status=%d detail=%s" % (host, status, detail))
+                last_error = XiaoError("HTTP %d%s" % (status, ("（%s）" % detail) if detail else ""))
+                continue
+            try:
+                payload = json.loads(result.get("body") or "{}")
+            except ValueError:
+                last_error = XiaoError("返回格式异常")
+                continue
+            if not isinstance(payload, dict):
+                last_error = XiaoError("返回格式异常")
+                continue
+            activation = payload.get("activation")
+            websocket = payload.get("websocket")
+            self.activation = ""
+            if isinstance(activation, dict) and activation.get("code"):
+                self.activation = str(activation["code"])
+            ws_url, ws_token = "", ""
+            if isinstance(websocket, dict):
+                ws_url = str(websocket.get("url") or "")
+                ws_token = str(websocket.get("token") or "")
+            elif isinstance(websocket, str):
+                ws_url = websocket
+            if ws_url.startswith("wss://"):
+                self.websocket_url = ws_url
+                self.token = ws_token
+                self.config_at = time.time()
+                self.log("xiao ota %s ok ws_host=%s token=%s" % (
+                    host, urlsplit(ws_url).hostname or "", "yes" if ws_token else "no"))
+                return
+            if self.activation:
+                self.status("小智待绑定 · 绑定码 %s（请到 xiaozhi.me 添加设备）" % self.activation)
+                raise XiaoBindError(
+                    "小智尚未绑定，请在 xiaozhi.me 控制台添加设备，绑定码 %s" % self.activation)
+            last_error = XiaoError("响应缺少小智服务地址")
+        if isinstance(last_error, XiaoError):
+            raise last_error
+        raise XiaoError("无法连接小智服务，请检查网络")
+
+    def _friendly_open_error(self, text):
+        upper = (text or "").upper()
+        if "HTTP_401" in upper or "HTTP_403" in upper:
+            if self.activation:
+                return "小智待绑定 · 绑定码 %s（请到 xiaozhi.me 添加设备）" % self.activation
+            code = "401" if "HTTP_401" in upper else "403"
+            return "小智服务拒绝了设备连接 (HTTP %s)，请到 xiaozhi.me 检查绑定" % code
+        if "TIMEOUT" in upper:
+            return "连接小智服务超时，稍后自动重试"
+        if "HOST" in upper or "TLS" in upper or "URL" in upper:
+            return "小智服务地址异常，稍后自动重试"
+        return "无法连接小智服务，请检查网络"
+
+    async def _drop_locked(self):
+        channel, self.channel = self.channel, None
+        if self.closed_event is not None:
+            self.closed_event.set()
+        task, self.recv_task = self.recv_task, None
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
+
+    async def ensure_connected(self):
+        async with self.connect_lock:
+            if (self.channel is not None and self.closed_event is not None
+                    and not self.closed_event.is_set()):
+                return
+            await self._drop_locked()
+            self.status("正在连接小智…")
+            last_error = None
+            for attempt in (0, 1):
+                try:
+                    await self._load_config(force=(attempt == 1))
+                except XiaoBindError:
+                    raise
+                except Exception as error:
+                    last_error = error if isinstance(error, XiaoError) else XiaoError(str(error))
+                    if attempt == 0:
+                        continue
+                    raise
+                if not self.websocket_url:
+                    continue
+                headers = identity_headers(self.device, self.client, self.version,
+                                           self.token or None)
+                headers["Protocol-Version"] = "1"
+                try:
+                    channel = await asyncio.to_thread(
+                        self.callbacks.xiaoOpen, self.websocket_url, compact(headers))
+                except Exception as error:
+                    text = str(error)
+                    self.log("xiao ws open attempt=%d error=%s" % (attempt, text[:120]))
+                    if attempt == 0 and ("HTTP_401" in text.upper()
+                                         or "HTTP_403" in text.upper()):
+                        self.config_at = 0
+                        self.websocket_url = ""
+                        self.token = ""
+                        continue
+                    last_error = XiaoError(self._friendly_open_error(text))
+                    continue
+                closed = asyncio.Event()
+                self.channel = channel
+                self.closed_event = closed
+                self.hello_event = asyncio.Event()
+                self.session_id = ""
+                self.recv_task = asyncio.create_task(self._receive_loop(channel, closed))
+                # The client speaks first with its hello; the server answers
+                # with its own hello carrying the session id and audio params.
+                if not await self._send_event({
+                        "type": "hello", "version": 1, "transport": "websocket",
+                        "audio_params": {"format": "opus", "sample_rate": 16000,
+                                         "channels": 1, "frame_duration": 60},
+                        "features": {"mcp": True}}):
+                    last_error = XiaoError("小智连接已断开，请稍后重试")
+                    await self._drop_locked()
+                    continue
+                try:
+                    await asyncio.wait_for(self.hello_event.wait(), 8)
+                except asyncio.TimeoutError:
+                    pass
+                if closed.is_set():
+                    last_error = XiaoError("小智连接被服务关闭，请稍后重试")
+                    await self._drop_locked()
+                    continue
+                self.status("小智已在线 · 选中后按住 OK 说话")
+                return
+            raise last_error or XiaoError("小智连接失败，请稍后重试")
+
+    async def keeper(self):
+        """Keep XiaoZhi online even when the Muse connection fails with 401."""
+        while not self.stopping:
+            try:
+                await self.ensure_connected()
+                event = self.closed_event
+                if event is not None:
+                    await event.wait()
+                if self.stopping:
+                    break
+                self.status("小智连接已断开，正在重连…")
+                await asyncio.sleep(2)
+            except asyncio.CancelledError:
+                raise
+            except XiaoBindError:
+                await asyncio.sleep(8)
+            except Exception as error:
+                if self.stopping:
+                    break
+                self.last_error = str(error)
+                self.log("xiao keeper error=%s" % self.last_error[:160])
+                if not self.activation:
+                    self.status("小智连接失败：%s" % self.last_error[:56])
+                await asyncio.sleep(8)
+
+    async def _receive_loop(self, channel, closed):
+        try:
+            while True:
+                raw = await asyncio.to_thread(channel.receive, 500)
+                if raw is None:
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("type")
+                if kind == "hello":
+                    self.session_id = str(event.get("session_id") or self.session_id
+                                          or uuid.uuid4().hex)
+                    if self.hello_event is not None:
+                        self.hello_event.set()
+                    continue
+                if kind == "mcp":
+                    asyncio.create_task(self._handle_mcp(channel, event.get("payload")))
+                    continue
+                if kind == "__closed__":
+                    break
+                if kind == "error":
+                    message = str(event.get("message") or event.get("description") or "小智服务返回错误")
+                    self.last_error = message[:120]
+                    self.status("小智：" + self.last_error[:60])
+                    event = {"type": "error", "message": message}
+                queue = self.turn_queue
+                if queue is not None:
+                    try:
+                        queue.put_nowait(event)
+                    except asyncio.QueueFull:
+                        pass
+                if kind == "close":
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if self.channel is channel:
+                self.channel = None
+                closed.set()
+                queue = self.turn_queue
+                if queue is not None:
+                    try:
+                        queue.put_nowait({"type": "__closed__"})
+                    except asyncio.QueueFull:
+                        pass
+            try:
+                channel.close()
+            except Exception:
+                pass
+
+    def _drop_current(self):
+        channel, self.channel = self.channel, None
+        if self.closed_event is not None:
+            self.closed_event.set()
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass
+
+    # ---- Optional MCP web search ----------------------------------------
+    async def _handle_mcp(self, channel, payload):
+        if not isinstance(payload, dict):
+            return
+        if "id" not in payload:
+            return      # JSON-RPC notification (e.g. notifications/initialized)
+        method = payload.get("method")
+        request_id = payload.get("id")
+        reply = {"jsonrpc": "2.0", "id": request_id}
+        if method == "initialize":
+            reply["result"] = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "muse-passport", "version": self.version},
+            }
+        elif method == "tools/list":
+            tools = []
+            if self.search_enabled():
+                tools.append({
+                    "name": "web_search",
+                    "description": "Search the web for current facts when the user asks for news or fresh information.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string", "description": "Search query"}},
+                        "required": ["query"],
+                    },
+                })
+            reply["result"] = {"tools": tools}
+        elif method == "tools/call":
+            params = payload.get("params") or {}
+            name = str(params.get("name") or "")
+            arguments = params.get("arguments") or {}
+            query = str(arguments.get("query") or arguments.get("q") or "").strip()
+            if self.search_enabled() and name in ("web_search", "search") and query:
+                self.status("小智正在搜索：" + query[:32])
+                try:
+                    items = await asyncio.to_thread(web_search, self.network, query)
+                    self.sources(source_summary(items))
+                    reply["result"] = {"content": [{
+                        "type": "text",
+                        "text": compact({"query": query, "results": items}),
+                    }]}
+                except Exception as error:
+                    self.sources("联网搜索失败，请稍后再试")
+                    reply["result"] = {
+                        "content": [{"type": "text",
+                                     "text": compact({"query": query, "results": [],
+                                                      "error": str(error)[:100]})}],
+                        "isError": True,
+                    }
+                if self.current_turn is not None:
+                    self.status("小智正在思考…")
+            else:
+                reply["result"] = {
+                    "content": [{"type": "text",
+                                 "text": compact({"results": [], "error": "search disabled"})}],
+                    "isError": True,
+                }
+        else:
+            reply["error"] = {"code": -32601, "message": "Method not found"}
+        try:
+            await asyncio.to_thread(channel.sendText, compact({
+                "session_id": self.session_id, "type": "mcp", "payload": reply}))
+        except Exception:
+            pass
+
+    # ---- One conversation turn ------------------------------------------
+    async def converse(self, pcm):
+        async with self.turn_lock:
+            await self.ensure_connected()
+            channel = self.channel
+            if channel is None:
+                raise XiaoError("小智尚未连接")
+            queue = asyncio.Queue(maxsize=128)
+            self.turn_queue = queue
+            session_id = self.session_id or ""
+            self.status("小智正在听…")
+            if not await self._send_event({
+                    "session_id": session_id, "type": "listen",
+                    "state": "start", "mode": "manual"}):
+                self._drop_current()
+                raise XiaoError("小智连接已断开，请再试一次")
+            try:
+                sent = await asyncio.to_thread(channel.sendPcm, bytes(pcm))
+            except Exception:
+                sent = False
+            if not sent:
+                self._drop_current()
+                raise XiaoError("小智发送音频失败，请再试一次")
+            if not await self._send_event({
+                    "session_id": session_id, "type": "listen", "state": "stop"}):
+                self._drop_current()
+                raise XiaoError("小智连接已断开，请再试一次")
+            self.status("小智正在思考…")
+            transcript, sentences, llm_text = "", [], ""
+            tts_started = False
+            deadline = time.monotonic() + 45
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise XiaoError("小智没有回应，请再试一次")
+                    try:
+                        event = await asyncio.wait_for(queue.get(), min(remaining, 2.0))
+                    except asyncio.TimeoutError:
+                        if self.closed_event is not None and self.closed_event.is_set():
+                            raise XiaoError("小智连接已断开，请再试一次")
+                        continue
+                    kind = event.get("type")
+                    if kind == "__closed__":
+                        raise XiaoError("小智连接已断开，请再试一次")
+                    if kind == "stt":
+                        transcript = str(event.get("text") or transcript)
+                    elif kind == "llm":
+                        text = str(event.get("text") or "")
+                        # Official server uses this event for an emoji/emotion;
+                        # keep it only as a fallback when it contains real words.
+                        if text and re.search(r"[0-9A-Za-z\u4e00-\u9fff]", text):
+                            llm_text = text
+                    elif kind == "tts":
+                        state = event.get("state")
+                        if state == "start":
+                            tts_started = True
+                        elif state == "sentence_start":
+                            text = str(event.get("text") or "")
+                            # Tool-call debug placeholders such as
+                            # "% get_weather..." are not part of the answer.
+                            if text and not (text.lstrip().startswith("%")
+                                             and text.rstrip().endswith("...")):
+                                sentences.append(text)
+                        elif state == "stop":
+                            if tts_started or sentences:
+                                break
+                    elif kind == "error":
+                        raise XiaoError(str(event.get("message") or "小智服务返回错误"))
+                    elif kind == "goodbye":
+                        raise XiaoError("小智已结束本次对话")
+            except asyncio.CancelledError:
+                await self._send_event({"session_id": session_id, "type": "abort"})
+                raise
+            except XiaoError:
+                await self._send_event({"session_id": session_id, "type": "abort"})
+                raise
+            finally:
+                if self.turn_queue is queue:
+                    self.turn_queue = None
+            reply = "".join(sentences).strip() or llm_text.strip()
+            if not reply:
+                raise XiaoError("小智没有回复内容，请再试一次")
+            self.status("小智已回复")
+            return transcript.strip(), reply
+
+    # ---- Passport recording + synthetic history pages --------------------
+    def _new_history(self, note_id):
+        history = {"mark": 1, "next_seq": 2, "rows": []}
+        self.histories[note_id] = history
+        return history
+
+    def _append_row(self, history, row):
+        row["seq"] = history["next_seq"]
+        history["next_seq"] += 1
+        history["rows"].append(row)
+        return row
+
+    def begin(self, identifier):
+        if self.finish_task is not None and not self.finish_task.done():
+            self.finish_task.cancel()
+        note_id = "%s%d" % (PREFIX, identifier)
+        history = self._new_history(note_id)
+        turn = {
+            "identifier": identifier,
+            "note_id": note_id,
+            "history": history,
+            "payload": bytearray(),
+            "decoder": {"sequence": 0, "samples": 0},
+            "error": "",
+            "ended": False,
+        }
+        self.current_turn = turn
+        self.finish_task = None
+        self.status("小智正在听…")
+        return note_id
+
+    def feed(self, identifier, data):
+        turn = self.current_turn
+        if turn is None or turn["identifier"] != identifier:
+            return False
+        if turn["ended"] or not data:
+            return True
+        end = bool(data[0])
+        chunk = data[1:]
+        if chunk and not turn["error"]:
+            try:
+                pcm = decode_adpcm(chunk, turn["decoder"])
+                if len(pcm):
+                    turn["payload"].extend(pcm)
+            except Exception:
+                turn["error"] = "录音无效或超过 30 秒，请重新按住 OK 说话"
+                self.status(turn["error"])
+        if end:
+            turn["ended"] = True
+            self.finish_task = asyncio.create_task(self._finish(turn))
+        return True
+
+    def cancel(self, identifier):
+        turn = self.current_turn
+        if turn is None or turn["identifier"] != identifier:
+            return False
+        turn["ended"] = True
+        if self.finish_task is not None and not self.finish_task.done():
+            self.finish_task.cancel()
+        self.status("等待小智对话")
+        return True
+
+    async def _finish(self, turn):
+        pcm = bytes(turn["payload"])
+        error = turn["error"]
+        if not error and len(pcm) < 320:
+            error = "录音无效或超过 30 秒，请重新按住 OK 说话"
+        if error:
+            if self.current_turn is turn:
+                self._store_reply(turn, error)
+            return
+        self.status("小智正在思考…")
+        try:
+            transcript, reply = await self.converse(pcm)
+        except asyncio.CancelledError:
+            raise
+        except XiaoBindError as bind:
+            if self.current_turn is turn:
+                self._store_reply(turn, str(bind))
+            return
+        except Exception as failure:
+            message = str(failure) if isinstance(failure, XiaoError) else "小智暂时不可用，请稍后重试"
+            if self.current_turn is turn:
+                self.status(message[:60])
+                self._store_reply(turn, message)
+            return
+        if self.current_turn is not turn:
+            return
+        history = turn["history"]
+        if transcript:
+            self._append_row(history, {
+                "event_name": "message.user",
+                "message_id": turn["note_id"],
+                "display_text": transcript,
+                "display_text_ready": True,
+                "reply_to_message_id": "",
+            })
+        reply_id = turn["note_id"] + "-r"
+        self._append_row(history, {
+            "event_name": "message.assistant",
+            "message_id": reply_id,
+            "display_text": reply,
+            "display_text_ready": True,
+            "reply_to_message_id": turn["note_id"],
+        })
+        self.reply_texts[reply_id] = reply
+        self.reply_texts[turn["note_id"]] = reply
+        self.status("小智已回复 · 可在 Passport 上翻阅")
+
+    def _store_reply(self, turn, text):
+        history = turn["history"]
+        if history["rows"]:
+            return
+        reply_id = turn["note_id"] + "-r"
+        self._append_row(history, {
+            "event_name": "message.assistant",
+            "message_id": reply_id,
+            "display_text": text,
+            "display_text_ready": True,
+            "reply_to_message_id": turn["note_id"],
+        })
+        self.reply_texts[reply_id] = text
+        self.reply_texts[turn["note_id"]] = text
+
+    def active_note(self):
+        return self.current_turn["note_id"] if self.current_turn else ""
+
+    def history_page(self, path):
+        note = self.active_note()
+        history = self.histories.get(note)
+        query = parse_qs(urlsplit(path).query)
+        if history is None:
+            rows = []
+            payload = {"ok": True, "result": {"chat_events": rows, "agent_busy": False}}
+            return compact(payload).encode()
+        if "after_seq" not in query:
+            rows = [{"seq": history["mark"], "event_name": "marker"}]
+        else:
+            try:
+                after = int(query["after_seq"][0])
+            except (ValueError, IndexError):
+                after = 0
+            rows = []
+            for row in history["rows"]:
+                if row["seq"] <= after:
+                    continue
+                if row["event_name"] == "message.assistant" and not row.get("display_text_ready"):
+                    break
+                visible = {key: value for key, value in row.items() if key != "reader_text"}
+                rows = [visible]
+                break
+        payload = {"ok": True, "result": {"chat_events": rows, "agent_busy": False}}
+        return compact(payload).encode()
+
+    def owns_reader(self, path):
+        query = parse_qs(urlsplit(path).query)
+        note = query.get("note", [""])[0]
+        return note.startswith(PREFIX) and note in self.histories
+
+    def reader_page(self, path):
+        query = parse_qs(urlsplit(path).query)
+        note = query.get("note", [""])[0]
+        history = self.histories.get(note)
+        if history is None:
+            return b'{"ok":false}'
+        cols = max(1, min(12, int(query.get("cols", [12])[0])))
+        lines = max(1, min(7, int(query.get("lines", [6])[0])))
+        users, replies, reply_starts = [], [], {}
+        reply_length = 0
+        ready = True
+        for row in history["rows"]:
+            if row["event_name"] == "message.user" and row["message_id"] == note:
+                text = (row.get("display_text") or "").split("\n[file:", 1)[0].strip()
+                if text and text != "[Voice note]":
+                    users.append(text)
+            elif row["event_name"] == "message.assistant":
+                text = row.get("display_text") or ""
+                ready &= bool(row.get("display_text_ready"))
+                if row.get("display_text_ready") and text:
+                    reply_starts[row["message_id"]] = reply_length + (2 if replies else 0)
+                    reply_length = reply_starts[row["message_id"]] + len(text)
+                    replies.append(text)
+        user_pages = wrap_pages(users[0] if users else "", cols, lines)
+        reply_text = "\n\n".join(replies).encode("utf-8")
+        truncated = len(reply_text) > TEXT_LIMIT
+        reply_pages, starts = wrap_page_layout(
+            reply_text[:TEXT_LIMIT].decode("utf-8", errors="ignore"), cols, lines)
+        pages = user_pages + reply_pages
+        try:
+            selected = int(query.get("page", [-1])[0])
+        except (ValueError, IndexError):
+            selected = -1
+        if query.get("message") and query.get("offset"):
+            message = query["message"][0]
+            try:
+                offset = int(query["offset"][0])
+            except ValueError:
+                offset = -1
+            if message not in reply_starts or offset < 0:
+                return b'{"ok":false}'
+            source = reply_starts[message] + offset
+            selected = len(user_pages) + max(
+                (i for i, start in enumerate(starts) if start <= source), default=0)
+        elif selected < 0:
+            selected = len(user_pages) if reply_pages else 0
+        selected = max(0, min(len(pages) - 1, selected)) if pages else 0
+        is_reply = selected >= len(user_pages)
+        offset = len(user_pages) if is_reply else 0
+        result = {
+            "ok": True, "page": selected, "pages": len(pages),
+            "role": "assistant" if is_reply else "user",
+            "role_page": selected - offset + 1 if pages else 0,
+            "role_pages": len(reply_pages) if is_reply else len(user_pages),
+            "text": pages[selected] if pages else "",
+            "truncated": truncated, "ready": bool(reply_pages and ready),
+        }
+        return compact(result).encode()
+
+    def speech_text(self, note, message=""):
+        if not str(note).startswith(PREFIX):
+            return None
+        text = self.reply_texts.get(message) or self.reply_texts.get(note)
+        return text if text else "。"
+
+    def shutdown(self):
+        self.stopping = True
+        if self.finish_task is not None and not self.finish_task.done():
+            self.finish_task.cancel()
+        channel, self.channel = self.channel, None
+        if channel is not None:
+            try:
+                channel.close()
+            except Exception:
+                pass

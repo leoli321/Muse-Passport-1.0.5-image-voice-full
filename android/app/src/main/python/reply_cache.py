@@ -1,15 +1,84 @@
 """Bounded per-connection reply cache from Muse's public NDJSON subscription."""
+import hashlib
 import json
+import re
 from collections import OrderedDict
 from urllib.parse import urlsplit, parse_qs
 
+import message_shape
+from reply_media import AUDIO, IMAGE, find_media
+
 
 TEXT_LIMIT = 64 * 1024  # full text remains on the phone, not on the ESP32
+CAPTION_PREVIEW = 768   # reply bytes sent to the Passport caption (mirror row)
+AUDIO_ONLY = "[语音消息]"
+IMAGE_ONLY = "[图片]"
+AUDIO_FOUND = "音频：已识别，等待 Passport 读取"
+AUDIO_SERVED = "音频：Passport 已读取这条回复"
+AUDIO_FAILED = "收到一条语音，但播放失败。"
+APPROVAL = "需要授权，请到手机上确认"
+APPROVAL_FOUND = "授权：收到授权请求，等待 Passport 读取"
+APPROVAL_SERVED = "授权：Passport 已读取提醒"
+CAPTION_LIMIT = 1000    # firmware chat-row text is 1024 bytes including NUL
+
+
+def _image_link(text):
+    """First picture URL in a reply: ![alt](url), <img src=...> or a bare link."""
+    for match in re.finditer(r'!\[[^\]]*\]\(\s*<?(https?://[^\s)>\'"]+)', text):
+        return match.group(1)
+    match = re.search(r'<img\b[^>]*?\ssrc=[\'"]?(https?://[^\s\'"<>]+)', text, re.I)
+    if match:
+        return match.group(1)
+    for match in re.finditer(r'https?://[^\s)>\'"]+', text):
+        url = match.group(0)
+        if re.search(r'\.(?:jpe?g|png|webp|gif|bmp)(?:[?#]|$)', url, re.I):
+            return url
+    return None
+
+
+def _row_image(row):
+    if row["event_name"] != "message.assistant" or not row["display_text_ready"]:
+        return None
+    return _image_link(row.get("reader_text", row["display_text"])) or row.get("image_file")
+
+
+def caption_text(text):
+    """Caption bytes for the Passport, keeping the reply's picture link.
+
+    Muse often ends a reply with ![alt](url); the firmware only reads the
+    caption, so a picture link past the preview budget used to be dropped and
+    the Passport never saw it."""
+    raw = text.encode('utf-8')
+    if len(raw) <= CAPTION_PREVIEW:
+        return text
+    cut = raw[:CAPTION_PREVIEW].decode('utf-8', errors='ignore')
+    link = _image_link(text)
+    if not link or link in cut:
+        return cut
+    suffix = "\n![img](%s)" % link
+    size = len(suffix.encode('utf-8'))
+    if size >= CAPTION_LIMIT:
+        return cut  # a cut-off URL is useless; the row's image flag still works
+    head = raw[:min(CAPTION_PREVIEW, CAPTION_LIMIT - size)].decode('utf-8', errors='ignore')
+    return head + suffix
+
+
+def _approval_id(item):
+    value = item.get("approval_id") if isinstance(item, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _undecided(item):
+    return (not item.get("decision") and not item.get("decided_at_ms")
+            and item.get("status") in (None, "", "pending", "requested", "waiting"))
 
 
 class ReplyCache:
-    def __init__(self, diagnostic=None):
+    def __init__(self, diagnostic=None, reminded=None):
         self.diagnostic = diagnostic
+        # Approvals the device has shown. Shared across reconnects, since Muse
+        # lists every open approval again on each new subscription.
+        self.reminded = OrderedDict() if reminded is None else reminded
         self.buffer = bytearray()
         self.rows = OrderedDict()
         self.seq = 0
@@ -43,6 +112,7 @@ class ReplyCache:
                 "event_name": event, "reply_to_message_id": parent,
                 "display_text": "", "display_text_ready": ready}
         row = self.rows[identifier]
+        writing = not row["display_text_ready"]
         raw = text.encode('utf-8')
         truncated = len(raw) > TEXT_LIMIT
         text = raw[:TEXT_LIMIT].decode('utf-8', errors='ignore')
@@ -56,14 +126,101 @@ class ReplyCache:
                    display_text_ready=bool(ready or finished))
         if ready and event == "message.assistant":
             row["finished"] = True
+            if writing and any(other.get("served") and other["seq"] > row["seq"] for other in self.rows.values()):
+                # The device is past this row (a sound card overtook the text)
+                # and only reads higher numbers.
+                self.seq += 1
+                row["seq"] = self.seq
+                self.rows.move_to_end(identifier)
         if parent:
             row["reply_to_message_id"] = parent
         while len(self.rows) > 32:
             self.rows.popitem(last=False)
 
+    def _media(self, identifier, payload):
+        """Remember what a reply attaches: its picture, and the sound to play instead of TTS."""
+        row = self.rows.get(identifier)
+        if not row or row["event_name"] != "message.assistant":
+            return
+        for field, kind in (("audio", AUDIO), ("image_file", IMAGE)):
+            found = find_media(kind, payload)
+            if not found:
+                continue
+            if field == "audio":
+                message_shape.LOG.note(AUDIO_FOUND)
+            if isinstance(found, bytes):
+                for other in self.rows.values():    # files are large: keep only the newest
+                    if isinstance(other.get(field), bytes):
+                        other[field] = None
+            # Muse repeats messages, and may sign the same link anew each time.
+            key = (field, found.split("?")[0] if isinstance(found, str) else hash(found))
+            known = row.setdefault("media", {})
+            late = "%s#%d" % (identifier[:66], self.seq + 1)
+            if known.get(key, identifier if not row.get("served") else None) == identifier:
+                row[field] = found
+                known[key] = identifier
+            elif key in known:
+                if known[key] in self.rows:
+                    self.rows[known[key]][field] = found
+            else:
+                known[key] = late
+                # Muse shows its voice bubble below a text the device already
+                # has. The device never rereads a row, so make it a reply of its own.
+                self._row(late, "message.assistant", AUDIO_ONLY if field == "audio" else IMAGE_ONLY, True, row["reply_to_message_id"])
+                self.rows[late][field] = found
+        if row["display_text_ready"] and not row["display_text"] and (row.get("audio") or row.get("image_file")):
+            # The device ignores replies without text.
+            row["display_text"] = row["reader_text"] = AUDIO_ONLY if row.get("audio") else IMAGE_ONLY
+
+    def _card(self, identifier, payload):
+        """Muse sends a voice, song or picture as a card of its own: it has no
+        start or done event, and its message_id may be the user's message."""
+        for field, kind, label in (("audio", AUDIO, AUDIO_ONLY), ("image_file", IMAGE, IMAGE_ONLY)):
+            found = find_media(kind, payload)
+            if found:
+                if field == "audio":
+                    message_shape.LOG.note(AUDIO_FOUND)
+                self._row(identifier, "message.assistant", label, True, "")
+                self.rows[identifier][field] = found
+                return
+
+    def _approvals(self, event, payload):
+        """Remind once per open approval; it can only be answered on the phone."""
+        if event == "approvals.snapshot":
+            pending = payload.get("pending_approvals")
+            if not isinstance(pending, list):
+                return
+            waiting = {_approval_id(item) for item in pending if _approval_id(item) and _undecided(item)}
+            closed = {row["approval"] for row in self.rows.values() if "approval" in row} - waiting
+        else:
+            item = payload if _approval_id(payload) else payload.get("approval")
+            identifier = _approval_id(item)
+            if not identifier:
+                return
+            asked = _undecided(item) and (item.get("status") or "request" in event or "pending" in event)
+            waiting, closed = ({identifier}, set()) if asked else (set(), {identifier})
+        for identifier in closed:
+            row = self.rows.get(self._approval_row(identifier))
+            if row and not row.get("served"):
+                del self.rows[row["message_id"]]
+        for identifier in sorted(waiting):
+            name = self._approval_row(identifier)
+            if identifier in self.reminded or name in self.rows:
+                continue
+            message_shape.LOG.note(APPROVAL_FOUND)
+            self._row(name, "message.assistant", APPROVAL, True, "")
+            self.rows[name]["approval"] = identifier
+
+    @staticmethod
+    def _approval_row(identifier):
+        # The firmware keeps short message IDs; an approval ID has 82 characters.
+        return "approval-" + hashlib.sha256(identifier.encode()).hexdigest()[:24]
+
     def feed(self, data):
         self.buffer.extend(data)
-        if len(self.buffer) > 1024 * 1024:
+        # Inline audio makes long lines.
+        if len(self.buffer) > 8 * 1024 * 1024:
+            message_shape.line_too_long(len(self.buffer))
             raise ValueError("Subscription line limit")
         while b'\n' in self.buffer:
             line, _, rest = self.buffer.partition(b'\n')
@@ -71,6 +228,7 @@ class ReplyCache:
             if not line.strip():
                 continue
             item = json.loads(line)
+            message_shape.record(item)
             if item.get("type") != "event":
                 continue
             payload = item.get("payload") or {}
@@ -83,11 +241,24 @@ class ReplyCache:
                 elif isinstance(status, str):
                     self.agent_busy = bool(status and status not in ("completed", "failed"))
                 continue
+            if event.startswith("approval"):
+                self._approvals(event, payload)
+                continue
+            if event == "delta.presentation":
+                identifier = payload.get("id") or payload.get("message_id")
+                if identifier and payload.get("role") != "user":
+                    self._card(identifier, payload)
+                continue
             identifier = payload.get("message_id") or item.get("message_id") or payload.get("id")
             if not identifier:
                 continue
             parent = payload.get("reply_to_message_id") or payload.get("parent_message_id") or ""
             text = payload.get("display_text") or payload.get("content") or ""
+            if isinstance(text, list):      # typed parts: [{"type": "text", "text": ...}, {"type": "audio", ...}]
+                text = "\n".join(part["text"] for part in text if isinstance(part, dict) and isinstance(part.get("text"), str))
+            elif not isinstance(text, str) or re.match(r"data:[a-z]+/[^,\s]*;base64,|[A-Za-z0-9+/_-]{200}", text, re.I):
+                # An attached file, not words to show or read.
+                text = ""
             if event in ("message.user", "message.assistant"):
                 self._row(identifier, event, text, payload.get("display_text_ready") is not False, parent)
             elif event == "delta.message_start":
@@ -98,26 +269,62 @@ class ReplyCache:
             elif event == "delta.message_done":
                 old = self.rows.get(identifier, {})
                 self._row(identifier, "message.assistant", text or old.get("reader_text", old.get("display_text", "")), True, parent)
+            elif (event.startswith(("message.", "delta.")) and "user" not in event
+                  and payload.get("role") != "user" and (find_media(AUDIO, payload) or find_media(IMAGE, payload))):
+                # An attachment must not finish a reply that is still being written.
+                ready = self.rows.get(identifier, {}).get("display_text_ready", event.startswith("message."))
+                self._row(identifier, "message.assistant", "" if self.rows.get(identifier, {}).get("display_text") else text, ready, parent)
+            if event.startswith(("message.", "delta.")) and event != "delta.text_append":
+                self._media(identifier, payload)
             if self.diagnostic and self.note_id and event in ("message.user", "message.assistant", "delta.message_start", "delta.message_done"):
                 row = self.rows.get(identifier, {})
                 self.diagnostic(event, len(row.get("display_text", "")), bool(parent in self.note_ids), len(self.note_ids))
 
-    def speech_text(self, note, message):
-        if not note or note != self.note_id:
-            return None
+    def _related(self, note):
+        """Assistant messages belonging to `note`, or to the device's turn."""
         related = set(self.note_ids)
+        if note:
+            related.add(note)
         for _ in self.rows:
             for row in self.rows.values():
                 if row["event_name"] == "message.assistant" and (
                         not row["reply_to_message_id"] or row["reply_to_message_id"] in related):
                     related.add(row["message_id"])
+        return related
+
+    def _anchor(self, note):
+        """`note` is the device turn's note, or a cached message (phone mirror)."""
+        return bool(note) and (note == self.note_id or note in self.rows)
+
+    def speech_text(self, note, message):
+        if not self._anchor(note):
+            return None
+        related = self._related(note)
         row = self.rows.get(message)
         if message not in related or not row or row["event_name"] != "message.assistant" or not row["display_text_ready"]:
             return None
-        return row.get("reader_text", row["display_text"])
+        text = row.get("reader_text", row["display_text"])
+        # A lone "。" has nothing to read, so speech ends normally.
+        return {AUDIO_ONLY: AUDIO_FAILED, IMAGE_ONLY: "。"}.get(text, text)
+
+    def speech_audio(self, note, message):
+        """Call after speech_text() accepted the same message."""
+        return self.rows[message].get("audio")
+
+    def _reading_order(self, after):
+        """Rows past `after`. The device waits at a reply that is still being
+        written, and Muse may not finish it before the approval is answered, so
+        a reminder goes first. _row() renumbers the reply once it is done."""
+        rows = [row for row in self.rows.values() if row["seq"] > after]
+        for row in rows:
+            if row["event_name"] == "message.assistant" and row["display_text_ready"]:
+                return [row] + rows if "approval" in row else rows
+        return rows
 
     def page(self, path):
         query = parse_qs(urlsplit(path).query)
+        # v5 idle watcher: mirror the phone's conversation, not only this turn.
+        mirror = query.get("mirror") == ["1"]
         if "after_seq" not in query:
             # Mark the start of this turn, rather than a user event which can
             # arrive before the upload ACK and the firmware's first poll.
@@ -127,42 +334,58 @@ class ReplyCache:
             rows = []
             # Assistant replies can form chains, and ACK may name both the
             # uploaded note and the message it replies to (upstream SDK).
-            related = set(self.note_ids)
-            for _ in range(len(self.rows)):
-                for value in self.rows.values():
-                    if value["event_name"] == "message.assistant" and (not value["reply_to_message_id"] or value["reply_to_message_id"] in related):
-                        related.add(value["message_id"])
-            for row in self.rows.values():
+            related = self._related("")
+            for row in self._reading_order(after):
                 own_user = row["event_name"] == "message.user" and row["message_id"] in self.note_ids
                 parent = row["reply_to_message_id"]
                 own_reply = row["event_name"] == "message.assistant" and self.note_id and (
                     parent in self.note_ids or parent in related or not parent)
-                if row["seq"] > after and (own_user or own_reply):
-                    visible = {k: v for k, v in row.items() if k not in ("finished", "reader_text", "truncated")}
+                mirrored = mirror and row["event_name"] == "message.assistant" and (
+                    row["display_text_ready"] or row["display_text"])
+                if row["seq"] > after and (own_user or own_reply or mirrored):
+                    visible = {k: v for k, v in row.items() if k not in ("finished", "reader_text", "truncated", "audio", "image_file", "served", "media", "approval")}
+                    row["served"] = row["display_text_ready"]
+                    if row["served"] and row.get("audio"):
+                        message_shape.LOG.note(AUDIO_SERVED)
+                    if row.get("approval") and row["approval"] not in self.reminded:
+                        message_shape.LOG.note(APPROVAL_SERVED)
+                        self.reminded[row["approval"]] = True
+                        while len(self.reminded) > 64:
+                            self.reminded.popitem(last=False)
                     if query.get("caption") == ["1"]:
-                        visible["display_text"] = visible["display_text"].encode()[:768].decode("utf-8", errors="ignore")
+                        visible["display_text"] = caption_text(visible["display_text"])
+                        # The device names the picture by seq; its URL stays here.
+                        visible["image"] = _row_image(row) is not None
                     if own_reply:
                         visible["reply_to_message_id"] = self.note_id
                     elif own_user:
                         visible["message_id"] = self.note_id
+                    elif mirrored:
+                        # Self-anchored: the device uses message_id as its note
+                        # for speech and reader requests. The phone's own parent
+                        # row may never have reached this cache.
+                        visible["reply_to_message_id"] = row["message_id"]
                     rows = [visible]
                     break
         return json.dumps({"ok": True, "result": {"chat_events": rows, "agent_busy": self.agent_busy}},
                           ensure_ascii=False, separators=(",", ":")).encode()
 
+    def image_url(self, seq):
+        for row in self.rows.values():
+            if row["seq"] == seq:
+                return _row_image(row)
+        return None
+
     def reader_page(self, path):
         """Local BLE reader endpoint. Never forwarded to the Muse VM."""
         query = parse_qs(urlsplit(path).query)
-        if query.get("note", [""])[0] != self.note_id or not self.note_id:
+        note = query.get("note", [""])[0]
+        if not self._anchor(note):
             return b'{"ok":false}'
+        anchor = self.note_ids | {note}
         cols = max(1, min(12, int(query.get("cols", [12])[0])))
         lines = max(1, min(7, int(query.get("lines", [6])[0])))
-        related = set(self.note_ids)
-        for _ in range(len(self.rows)):
-            for row in self.rows.values():
-                if row["event_name"] == "message.assistant" and (
-                    not row["reply_to_message_id"] or row["reply_to_message_id"] in related):
-                    related.add(row["message_id"])
+        related = self._related(note)
         users = []
         replies = []
         reply_starts = {}
@@ -171,7 +394,7 @@ class ReplyCache:
         ready = True
         for identifier, row in self.rows.items():
             text = row.get("reader_text", row["display_text"])
-            if row["event_name"] == "message.user" and identifier in self.note_ids:
+            if row["event_name"] == "message.user" and identifier in anchor:
                 text = text.split("\n[file:", 1)[0].strip()
                 if text and text != "[Voice note]":
                     users.append(text)

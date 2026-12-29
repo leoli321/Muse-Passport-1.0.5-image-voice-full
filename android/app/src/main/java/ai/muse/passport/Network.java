@@ -6,7 +6,7 @@ import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import javax.net.ssl.SSLException;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.*;
 import okhttp3.*;
 import okio.ByteString;
 import org.json.JSONObject;
@@ -49,10 +49,14 @@ public final class Network implements AutoCloseable {
             while ((n=input.read(chunk))!=-1) { output.write(chunk,0,n); if (output.size()>1024*1024) throw new IOException("API 响应过大"); }
             byte[] bytes=output.toByteArray();
             if (bytes.length>1024*1024) throw new IOException("API 响应过大");
-            return new JSONObject().put("status",r.code()).put("body",new String(bytes,java.nio.charset.StandardCharsets.UTF_8)).toString();
+            return new JSONObject().put("status",r.code()).put("retry_after",retryAfter(r.header("Retry-After"))).put("body",new String(bytes,java.nio.charset.StandardCharsets.UTF_8)).toString();
         } catch (IOException error) {
             throw new IOException(failureReason(error));
         }
+    }
+    /** Seconds; the header may also be a date, which is treated as absent. */
+    private static int retryAfter(String value) {
+        try{return value==null?0:Math.max(0,Integer.parseInt(value.trim()));}catch(NumberFormatException e){return 0;}
     }
     public Channel open(String url,String headers) throws Exception {
         Channel c=new Channel(); c.socket=client.newWebSocket(request(url,headers).build(),c);
@@ -61,24 +65,25 @@ public final class Network implements AutoCloseable {
         return c;
     }
     public static final class Channel extends WebSocketListener implements AutoCloseable {
-        private final BlockingQueue<byte[]> incoming=new ArrayBlockingQueue<>(64);
+        private final BlockingQueue<byte[]> incoming=new LinkedBlockingQueue<>();
+        private final AtomicLong waiting=new AtomicLong(); // bytes in incoming; a file arrives faster than it is decrypted
         private final CountDownLatch opened=new CountDownLatch(1);
         private final AtomicBoolean closed=new AtomicBoolean();
         private volatile String failure;
         private WebSocket socket;
         @Override public void onOpen(WebSocket ws,Response r) { opened.countDown(); }
         @Override public void onMessage(WebSocket ws,ByteString bytes) {
-            if (bytes.size()>1024*1024 || !incoming.offer(bytes.toByteArray())) { failure="Muse 接收队列已满"; close(); }
+            if (bytes.size()>1024*1024 || waiting.addAndGet(bytes.size())>24*1024*1024 || !incoming.offer(bytes.toByteArray())) { failure="Muse 接收队列已满"; close(); }
         }
         @Override public void onMessage(WebSocket ws,String text) { failure="Muse 返回非二进制协议"; close(); }
         @Override public void onFailure(WebSocket ws,Throwable t,Response r) {
-            failure=r==null?failureReason(t):"PASSPORT_WS_HTTP_"+r.code(); closed.set(true); opened.countDown();
+            failure=r==null?failureReason(t):"PASSPORT_WS_HTTP_"+r.code()+(r.code()==429?"_RETRY_"+retryAfter(r.header("Retry-After")):""); closed.set(true); opened.countDown();
         }
         @Override public void onClosed(WebSocket ws,int code,String reason) { closed.set(true); opened.countDown(); }
         @Override public void onClosing(WebSocket ws,int code,String reason) { ws.close(code,null); closed.set(true); }
         public byte[] receive() throws Exception {
             byte[] b=incoming.poll(1,TimeUnit.SECONDS);
-            if (b!=null) return b;
+            if (b!=null) { waiting.addAndGet(-b.length); return b; }
             if (closed.get()) throw new IOException(failure==null?"Muse 连接结束":failure);
             return null;
         }

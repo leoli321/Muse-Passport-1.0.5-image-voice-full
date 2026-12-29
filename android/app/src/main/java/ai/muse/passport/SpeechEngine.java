@@ -83,16 +83,28 @@ final class SpeechEngine {
         }
         if(voices==null){systemVoice=SystemVoice.UNAVAILABLE;throw new IOException("System voice connection unavailable");}
         Voice voice=voices.stream().filter(v->"zh".equals(v.getLocale().getLanguage())
-                && Arrays.asList("CN","TW","SG","").contains(v.getLocale().getCountry()) && !v.isNetworkConnectionRequired()
-                && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
+                && Arrays.asList("CN","TW","SG","").contains(v.getLocale().getCountry()) && offline(v))
                 .sorted(Comparator.comparing(v->!"CN".equals(v.getLocale().getCountry()))).findFirst().orElse(null);
+        // Some engines label their Chinese voice differently (cmn, zho). Let the
+        // engine choose, but never a network voice: that would upload the reply.
+        if(voice==null && tts.setLanguage(Locale.SIMPLIFIED_CHINESE)>=TextToSpeech.LANG_AVAILABLE){
+            Voice chosen=tts.getVoice();if(chosen!=null && offline(chosen))voice=chosen;
+        }
         systemVoice=voice==null?SystemVoice.MISSING:SystemVoice.READY;
         return voice;
     }
+    private static boolean offline(Voice v) {
+        return !v.isNetworkConnectionRequired() && !v.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
+    }
     void request(long id,String text,long limit,Sender sender) {request(id,text,limit,sender,false);}
-    void request(long id,String text,long limit,Sender sender,boolean follow) {
+    void request(long id,String text,long limit,Sender sender,boolean follow) {request(id,text,limit,sender,follow,null);}
+    void request(long id,String text,long limit,Sender sender,boolean follow,ReplyAudio.Source audio) {
         stop();Run run=new Run(id,limit,sender);run.follow=follow;current=run;
-        worker.execute(()->speak(run,text,new SpeechSettings(context)));
+        worker.execute(()->{
+            if(audio!=null && playAudio(run,audio))return;
+            speak(run,text,new SpeechSettings(context));
+            if(audio!=null)status="Muse 语音"+ReplyAudio.result;   // say why, not that the fallback text was read
+        });
     }
     void feedback(byte[] bytes) {
         if(bytes.length!=9 || (bytes[8]&255)>5)return;
@@ -111,11 +123,11 @@ final class SpeechEngine {
         if(track!=null){try{track.stop();}catch(IllegalStateException ignored){/* Static PCM may not have been written yet. */}}
     }
     private void send(Run run,int kind,byte[] opus) throws Exception {
-        run.check();if(current!=run || !run.sender.send(SpeechWire.packet(run.id,run.frame,kind,opus)))throw new IOException("BLE disconnected");
+        run.check();if(current!=run || !run.sender.send(SpeechWire.packet(run.id,run.frame,kind,opus)))throw new ReplyAudio.Failure("蓝牙发送失败或已断开");
     }
     private void packet(Run run,byte[] opus,long origin) throws Exception {
         synchronized(run){long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
-            while(run.frame>=run.limit){run.check();if(System.nanoTime()>deadline)throw new TimeoutException();run.wait(100);}}
+            while(run.frame>=run.limit){run.check();if(System.nanoTime()>deadline)throw new ReplyAudio.Failure("Passport 15 秒没有继续接收音频");run.wait(100);}}
         if(run.follow){
             byte[] located=new byte[4+opus.length];for(int i=0;i<4;i++)located[i]=(byte)(origin>>(8*i));
             System.arraycopy(opus,0,located,4,opus.length);send(run,5,located);
@@ -128,6 +140,36 @@ final class SpeechEngine {
         void feed(short[] samples) throws Exception {for(short s:samples){if(count==0)pendingOrigin=run.origin;pending[count++]=s;if(count==960){packet(run,opus.packet(pending),pendingOrigin);count=0;}}}
         void finish() throws Exception {if(count>0){Arrays.fill(pending,count,960,(short)0);packet(run,opus.packet(pending),pendingOrigin);count=0;}Arrays.fill(pending,(short)0);packet(run,opus.packet(pending),run.origin);}
         public void close(){opus.close();}
+    }
+    private static String sent(Run run){return "（已发送约 "+run.frame*60/1000+" 秒）";}
+    private static String stopped(Run run) {
+        return (run.state==5?"播放失败：Passport 报告播放出错":run.state==3?"播放已停止：Passport 上按键、关闭扬声器或 Muse 连接中断"
+                :"播放已停止：手机收到新的朗读请求或蓝牙断开")+sent(run);
+    }
+    /** False if nothing was sent, so the reply text can still be read aloud. */
+    private boolean playAudio(Run run,ReplyAudio.Source audio) {
+        Encoder encoder=null;
+        try {
+            run.check();encoder=new Encoder(run);status="正在播放 Muse 语音";ReplyAudio.result="正在下载或播放";
+            ReplyAudio.play(audio,context.getCacheDir(),encoder::feed,run::check,c->{call=c;if(c!=null && run.cancelled)c.cancel();});
+            encoder.finish();send(run,1,new byte[0]);finished(run);
+            status=run.state==2?"Muse 语音播放完成":run.state==5?"Muse 语音播放失败":"播放已停止";
+            ReplyAudio.record(run.state==2?status:stopped(run));
+        }catch(Exception e){
+            if(run.cancelled || run.state==3 || run.state==5){status=run.state==5?"Muse 语音播放失败":"播放已停止";ReplyAudio.record(stopped(run));}
+            else {
+                ReplyAudio.record("播放失败："+ReplyAudio.reason(e)+(run.frame==0?"":sent(run)));
+                if(run.frame==0)return false;
+                status="Muse 语音播放中断";
+                if(current==run)run.sender.send(SpeechWire.packet(run.id,run.frame,4,new byte[0]));
+            }
+        }finally{if(encoder!=null)encoder.close();}
+        if(current==run)current=null;
+        return true;
+    }
+    private void finished(Run run) throws Exception {
+        synchronized(run){long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+            while(run.state<2){run.check();if(System.nanoTime()>deadline)throw new ReplyAudio.Failure("Passport 没有确认播放完成");run.wait(100);}}
     }
     private void speak(Run run,String text,SpeechSettings settings) {
         try {
@@ -154,9 +196,7 @@ final class SpeechEngine {
                     encoder.finish();
                 }finally{encoder.close();}
             }
-            send(run,1,new byte[0]);
-            synchronized(run){long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
-                while(run.state<2){run.check();if(System.nanoTime()>deadline)throw new TimeoutException();run.wait(100);}}
+            send(run,1,new byte[0]);finished(run);
             status=run.state==2?(sentences.isEmpty()?"无可朗读内容，文字仍可阅读":"朗读完成"):
                 run.state==5?"朗读失败，文字仍可阅读":"朗读已停止";
         }catch(Exception e){

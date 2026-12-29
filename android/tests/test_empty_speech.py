@@ -24,9 +24,25 @@ import java.util.concurrent.*;
 import java.io.*;
 class EmptySpeechHarness {
     static String status;
-    static int encoded, synthesized;
+    static int encoded, synthesized, fed;
     volatile Run current;
     interface Sender {boolean send(byte[] body);}
+    static class Context {File getCacheDir(){return null;}}
+    static class Call {void cancel(){}}
+    Context context=new Context();Call call;
+    static class ReplyAudio {
+        static String result;static int samples;static Exception failure;
+        static class Source {}
+        static class Failure extends IOException {Failure(String message){super(message);}}
+        static void record(String outcome){result=outcome;}
+        interface Sink {void accept(short[] samples) throws Exception;}
+        interface Check {void run() throws InterruptedException;}
+        interface CallHolder {void set(Call call);}
+        static String reason(Exception e){return e.getMessage();}
+        static void play(Source source,File dir,Sink sink,Check check,CallHolder calls) throws Exception {
+            sink.accept(new short[samples]);check.run();if(failure!=null)throw failure;
+        }
+    }
     static class SpeechSettings {boolean cloud;boolean useCloud(){return cloud;}}
     static class OpusEncoder {
         OpusEncoder(){encoded++;}
@@ -73,6 +89,28 @@ class EmptySpeechHarness {
         engine.speak(engine.current,"正文。",new SpeechSettings());
         require(encoded==1 && synthesized==1 && writes.size()==3 && writes.get(0)[8]==0 && writes.get(1)[8]==0 && writes.get(2)[8]==1);
         require(status.equals("朗读完成"));
+        // A reply's own audio: played as is, never followed by TTS.
+        writes.clear();ReplyAudio.samples=960*2;
+        engine.current=new Run(7,8,body->{writes.add(body);if(body[8]==1)engine.current.feedback(0,2);return true;});
+        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && engine.current==null);
+        require(writes.size()==4 && writes.get(2)[8]==0 && writes.get(3)[8]==1 && status.equals("Muse 语音播放完成"));
+        // Nothing sent yet: the caller reads the text in the same session.
+        writes.clear();ReplyAudio.samples=100;ReplyAudio.failure=new IOException("HTTP 403");
+        engine.current=new Run(7,8,body->{writes.add(body);if(body[8]==1)engine.current.feedback(0,2);return true;});
+        require(!engine.playAudio(engine.current,new ReplyAudio.Source()) && writes.isEmpty() && engine.current!=null);
+        require(ReplyAudio.result.equals("播放失败：HTTP 403"));
+        engine.speak(engine.current,"正文。",new SpeechSettings());require(status.equals("朗读完成") && writes.get(0)[8]==0);
+        // Broken after it started: end the session instead of starting over.
+        writes.clear();ReplyAudio.samples=960;engine.current=new Run(7,8,body->{writes.add(body);return true;});
+        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && writes.get(1)[8]==4 && engine.current==null);
+        require(ReplyAudio.result.equals("播放失败：HTTP 403（已发送约 0 秒）"));
+        // The Passport gave up: say so, not that someone stopped it.
+        ReplyAudio.samples=960*20;engine.current=new Run(7,40,body->{if(++fed==17)engine.current.feedback(0,5);else engine.current.feedback(fed+8,1);return true;});
+        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && status.equals("Muse 语音播放失败"));
+        require(ReplyAudio.result.equals("播放失败：Passport 报告播放出错（已发送约 1 秒）"));
+        // Stopped by the user: silence, no text.
+        writes.clear();ReplyAudio.samples=0;engine.current=new Run(7,8,body->{writes.add(body);return true;});engine.current.cancelled=true;
+        require(engine.playAudio(engine.current,new ReplyAudio.Source()) && writes.isEmpty());
         // PCM from two sentences shares a frame; its first sample owns the origin.
         writes.clear();engine.current=new Run(8,8,body->{writes.add(body);return true;});engine.current.follow=true;
         var encoder=engine.new Encoder(engine.current);

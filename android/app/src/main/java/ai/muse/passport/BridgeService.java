@@ -23,6 +23,8 @@ public final class BridgeService extends Service {
     private static final UUID TX=UUID.fromString("4d757365-0012-4000-8000-6a6f6c6c7900");
     private static final UUID CCC=UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     public static volatile String status="尚未连接";
+    public static volatile String xiaoState="等待连接";
+    public static volatile String xiaoSources="";
     public static volatile boolean running;
     private HandlerThread thread;
     private Handler handler;
@@ -37,8 +39,8 @@ public final class BridgeService extends Service {
     private volatile boolean speechSupported, speechFollowSupported;
     private final BridgeProtocol protocol=new BridgeProtocol();
     private final ArrayDeque<Write> writes=new ArrayDeque<>();
-    private boolean busy, scanning, stopping, subscribed;
-    private int mtu=23, sequence=1, failures;
+    private boolean busy, refused, scanning, stopping, subscribed;
+    private int mtu=23, sequence=1, failures, refusedWrites;
     private volatile long epoch;
     private record Write(byte[] packet, CountDownLatch complete, java.util.concurrent.atomic.AtomicBoolean ok, boolean audio) {}
     @Override public void onCreate() {
@@ -257,14 +259,19 @@ public final class BridgeService extends Service {
         for (int i=0;i<packets.size();i++) writes.addLast(new Write(packets.get(i),i==packets.size()-1?complete:null,ok,type==BridgeProtocol.SPEECH_DATA));
         pump();
     }
+    private final Runnable writeAgain=() -> { refused=false; pump(); };
     private void pump() {
-        if (busy || writes.isEmpty() || gatt==null) return;
+        if (busy || refused || writes.isEmpty() || gatt==null) return;
         busy=true; Write write=writes.peekFirst(); byte[] data=write.packet;
         int mode=write.audio?BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE:BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
         boolean accepted;
         if (Build.VERSION.SDK_INT>=33) accepted=gatt.writeCharacteristic(rx,data,mode)==BluetoothStatusCodes.SUCCESS;
         else { rx.setWriteType(mode); rx.setValue(data); accepted=gatt.writeCharacteristic(rx); }
-        if (!accepted) { busy=false; retry("蓝牙发送繁忙，正在重连…"); }
+        if (accepted) { refusedWrites=0; return; }
+        busy=false;
+        // Android briefly refuses writes while another GATT operation finishes.
+        if (++refusedWrites<=50) { refused=true; handler.postDelayed(writeAgain,20); }
+        else retry("蓝牙发送繁忙，正在重连…");
     }
     public boolean sendMessage(int type,int id,byte[] body) {
         return sendMessage(type,id,body,epoch);
@@ -283,19 +290,89 @@ public final class BridgeService extends Service {
         return (speechSupported?(speechFollowSupported?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\"}":"{\"reply_speech\":\"opus-16000-60-v1\"}"):"").getBytes(StandardCharsets.UTF_8);
     }
     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}
+    /** Reply picture for the Passport: download, scale and re-encode as JPEG. */
+    public byte[] replyImage(String url) {
+        return ReplyImage.fetch(url);
+    }
+    /** The same for a picture sent inside the message instead of as a link. */
+    public byte[] replyImageFile(byte[] file) {
+        return ReplyImage.convert(file);
+    }
+    public void replyImageFailed(long status) {
+        ReplyImage.result="图片下载失败："+ReplyAudio.channelFailure((int)status).getMessage();
+    }
+    private byte[] fetchFromMuse(String url,long timeout,ReplyAudio.Check check) throws Exception {
+        PyObject b=backend;if(b==null)throw ReplyAudio.channelFailure(0);
+        PyObject pending=null;
+        try{
+            pending=b.callAttr("fetch",url);
+            long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(timeout);
+            while(!pending.callAttr("done").toBoolean()){
+                check.run();if(System.nanoTime()>deadline)throw ReplyAudio.channelFailure(0);
+                Thread.sleep(50);
+            }
+            java.util.List<PyObject> answer=pending.callAttr("result").asList();
+            int status=answer.get(0).toInt();if(status!=200)throw ReplyAudio.channelFailure(status);
+            return answer.get(1).toJava(byte[].class);
+        }catch(com.chaquo.python.PyException e){throw ReplyAudio.channelFailure(0);} // the connection ended meanwhile
+        finally{if(pending!=null)try{pending.callAttr("cancel");}catch(com.chaquo.python.PyException ignored){/* loop closed */}}
+    }
     public void replySpeech(long session,String text,long limit,long connection,boolean follow) {
         if(!speechSupported || connection!=epoch)return;
         speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported);
     }
+    /** A reply that brings its own sound: play it, or read `text` aloud if that fails. */
+    public void replyAudio(long session,String url,byte[] file,String text,long limit,long connection,boolean follow) {
+        if(!speechSupported || connection!=epoch)return;
+        speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported,new ReplyAudio.Source(url,file,ReplyAudio.onMuseServer(url)?this::fetchFromMuse:null));
+    }
+    /** True when the user selected XiaoZhi as the destination of the next recording. */
+    public boolean xiaoEnabled() {
+        return getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
+    }
+    /** Stable per-device XiaoZhi client id, kept across app restarts. */
+    public String xiaoClient(String device) {
+        String key="client."+(device==null?"":device);
+        String value=getSharedPreferences("passport_ai",0).getString(key,"");
+        if (!value.isEmpty()) return value;
+        value=UUID.randomUUID().toString();
+        if (!getSharedPreferences("passport_ai",0).edit().putString(key,value).commit()) {
+            throw new IllegalStateException("client id");
+        }
+        return value;
+    }
+    public boolean xiaoSearch() {
+        return getSharedPreferences("passport_ai",0).getBoolean("news",false);
+    }
+    public void xiaoStatus(String text) {
+        xiaoState=text==null?"":text;
+    }
+    /** Local diagnostics for adb logcat; callers must never include secrets. */
+    public void bridgeLog(String text) {
+        android.util.Log.i("MusePassport", text==null?"":text);
+    }
+    public void xiaoSources(String text) {
+        xiaoSources=text==null?"":text;
+    }
+    /** Open an independent XiaoZhi WebSocket; it shares only the phone network with Muse. */
+    public XiaoChannel xiaoOpen(String url,String headers) throws Exception {
+        return new XiaoChannel(url,headers);
+    }
+    /** Speak a XiaoZhi reply through Passport's existing speech channel. */
+    public void replyXiao(long session,String text,long limit,long connection,boolean follow) {
+        if(!speechSupported || connection!=epoch || text==null || text.isEmpty())return;
+        speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported);
+    }
     private void clearConnection() {
         speechSupported=false; speechFollowSupported=false; speech.stop();
+        xiaoState="蓝牙已断开，等待重连"; xiaoSources="";
         epoch++; stopScan(); subscribed=false; rx=null; protocol.reset();
         sdkSettingsSupported=false;
         if (sdkSettingsPending) sdkSettingsStatus="连接已中断，请重连后检查设置状态";
         sdkSettingsPending=false;
         if (gatt!=null) { gatt.disconnect(); gatt.close(); gatt=null; }
         for (Write w:writes) if (w.complete!=null) { w.ok.set(false); w.complete.countDown(); }
-        writes.clear(); busy=false;
+        writes.clear(); busy=false; refusedWrites=0; refused=false; handler.removeCallbacks(writeAgain);
         PyObject b=backend; backend=null;
         if (b!=null) python.execute(() -> b.callAttr("stop"));
         if (network!=null) { network.close(); network=null; }
