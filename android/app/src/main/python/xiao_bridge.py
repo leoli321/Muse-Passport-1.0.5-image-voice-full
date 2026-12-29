@@ -1,0 +1,98 @@
+"""XiaoZhi routing for the 1.0.33 Passport bridge. The Muse client is unchanged."""
+import asyncio
+import json
+
+from passport_bridge import Bridge as MuseBridge, ERROR, READY, OPEN, DATA, CANCEL
+
+
+class Bridge(MuseBridge):
+    def __init__(self, *args, **kwargs):
+        self._board_ready = False
+        self._muse_ready = False
+        self._route_lock = asyncio.Lock()
+        self._reload = 0
+        self._pending_reload = False
+        super().__init__(*args, **kwargs)
+
+    def _selected(self):
+        return self.xiao.available() and self.xiao.enabled()
+
+    async def _sync_xiao(self):
+        async with self._route_lock:
+            selected = self._selected()
+            # Pending history, reader and TTS requests must survive a Muse failure.
+            protect = self.xiao_mode and self.xiao.current_turn is not None
+            if (selected and self.xiao.online()) or protect:
+                if not self._board_ready:
+                    cap = bytes(self.callbacks.speechReady()) if hasattr(self.callbacks, "speechReady") else b""
+                    await super().emit(READY, 0, cap)
+                    self._board_ready = True
+            elif self._board_ready and not self._muse_ready:
+                await super().emit(ERROR, 0, b"XIAO OFFLINE")
+                self._board_ready = False
+
+    async def emit(self, kind, identifier, data):
+        if kind not in (READY, ERROR) or not self.xiao.available():
+            return await super().emit(kind, identifier, data)
+        async with self._route_lock:
+            self._muse_ready = kind == READY
+            if kind == ERROR and (self._selected() or self.xiao_mode):
+                # This error is for Muse only. It would drop all board requests.
+                return
+            if kind == READY and self._board_ready:
+                return
+            await super().emit(kind, identifier, data)
+            self._board_ready = kind == READY
+
+    async def _watch_xiao(self):
+        while not self.stopping:
+            if self.xiao.device:
+                if hasattr(self.callbacks, "xiaoReloadId"):
+                    serial = self.callbacks.xiaoReloadId()
+                    if serial != self._reload:
+                        self._reload = serial
+                        self._pending_reload = True
+                        if self.xiao.busy():
+                            self.xiao.status("本次对话结束后重新连接小智")
+                    if self._pending_reload and not self.xiao.busy():
+                        if await self.xiao.reload_config():
+                            self._pending_reload = False
+                await self._sync_xiao()
+            await asyncio.sleep(.25)
+
+    async def _reader(self):
+        if self.xiao.available():
+            if hasattr(self.callbacks, "xiaoReloadId"):
+                self._reload = self.callbacks.xiaoReloadId()
+            watcher = asyncio.create_task(self._watch_xiao())
+            try:
+                await super()._reader()
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+        else:
+            await super()._reader()
+
+    async def _command(self, kind, identifier, data):
+        if kind == OPEN:
+            request = json.loads(data)
+            path = request.get("path", "")
+            local = path.partition("?")[0]
+            if local == "/chat/stream" and self._selected():
+                if request.get("verb") != "POST" or request.get("audio") != "ima-adpcm-16000-v1":
+                    raise ValueError("Unsupported XiaoZhi stream")
+                self.xiao_mode = True
+                note = self.xiao.begin(identifier)
+                await self._respond(identifier, json.dumps({"ok": True, "result": {"message_id": note}}).encode())
+                return
+            if local == "/chat/history" and self._selected() and not self.xiao_mode and not self._muse_ready:
+                await self._respond(identifier, self.xiao.history_page(path))
+                return
+        if kind in (DATA, CANCEL) and self.xiao_mode:
+            # Never pass a stale or misnumbered XiaoZhi audio chunk into Muse.
+            if kind == DATA:
+                self.xiao.feed(identifier, data)
+            else:
+                self.xiao.cancel(identifier)
+            return
+        await super()._command(kind, identifier, data)

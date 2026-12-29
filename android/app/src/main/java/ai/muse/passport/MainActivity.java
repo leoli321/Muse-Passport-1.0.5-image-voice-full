@@ -22,7 +22,9 @@ public final class MainActivity extends Activity {
     private static final int INK=0xff251d35, MUTED=0xff786c87, PURPLE=0xff7551bf;
     private final Handler tick=new Handler(Looper.getMainLooper());
     private TextView state,deviceName,stateHint,settingsState;
-    private TextView xiaoStateText,xiaoSourcesText;
+    private TextView xiaoStateText,xiaoSourcesText,xiaoReplyText;
+    private LinearLayout xiaoPanel;
+    private Button reloadXiao;
     private Button targetMuse,targetXiao;
     private CheckBox xiaoNews;
     private Button settings;
@@ -45,7 +47,16 @@ public final class MainActivity extends Activity {
         settingsState.setText(BridgeService.sdkSettingsStatus);
         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
         boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
-        xiaoStateText.setText("小智状态："+BridgeService.xiaoState);
+        xiaoStateText.setText(BridgeService.xiaoState);
+        xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
+        reloadXiao.setEnabled(BridgeService.passportLinked);
+        String last=BridgeService.xiaoReply;
+        xiaoReplyText.setVisibility(last.isEmpty()?View.GONE:View.VISIBLE);
+        if (!last.contentEquals(xiaoReplyText.getText())) xiaoReplyText.setText(last);
+        if(xiao) {
+            state.setText(BridgeService.passportLinked?"Passport 蓝牙已连接":BridgeService.status);
+            stateHint.setText(BridgeService.passportLinked?"当前使用小智，按住 OK 说话。":"请先连接 Passport。");
+        }
         xiaoSourcesText.setText(BridgeService.xiaoSources.isEmpty()?"小智联网搜索：在下方勾选后生效":BridgeService.xiaoSources);
         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
         boolean news=getSharedPreferences("passport_ai",0).getBoolean("news",false);
@@ -85,6 +96,14 @@ public final class MainActivity extends Activity {
     private void chooseTarget(boolean xiao) {
         getSharedPreferences("passport_ai",0).edit().putBoolean("xiaozhi",xiao).apply();
         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
+        xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
+    }
+    private void openXiaoConsole() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://xiaozhi.me/console/")));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this,"请用浏览器打开 xiaozhi.me 控制台",Toast.LENGTH_LONG).show();
+        }
     }
     private Button button(String value,boolean primary) {
         Button b=new Button(this);b.setText(value);b.setAllCaps(false);b.setTextSize(16);
@@ -108,8 +127,8 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 语音伴侣",14,MUTED,false));hero.addView(title);add(box,hero,0);
-        add(box,text("让 Passport 通过蓝牙使用手机网络，随时与 Muse 对话。",16,MUTED,false),24);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.34",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
         state=text(BridgeService.status,20,INK,true);add(connection,state,12);
@@ -117,8 +136,8 @@ public final class MainActivity extends Activity {
         connect=button("连接 Passport",true);connect.setOnClickListener(v->prepare(true));add(connection,connect,20);
         disconnect=button("断开连接",false);disconnect.setOnClickListener(v->stopService(new Intent(this,BridgeService.class)));add(connection,disconnect,20);
         LinearLayout xiaoCard=card(box,16);
-        add(xiaoCard,text("同时连接 Muse 和小智",18,INK,true),0);
-        add(xiaoCard,text("两路连接互不等待：Muse 凭据异常时小智仍可在线。每次按住 OK 的录音只发送给下面选中的服务，不会被两边重复接收。",14,MUTED,false),10);
+        add(xiaoCard,text("对话服务",18,INK,true),0);
+        add(xiaoCard,text("切换从下一次录音生效。每次录音只发送给所选服务。",14,MUTED,false),10);
         add(xiaoCard,text("按住 OK 时使用",13,MUTED,true),14);
         LinearLayout targets=new LinearLayout(this);targets.setOrientation(LinearLayout.HORIZONTAL);
         targetMuse=button("Muse",false);targetMuse.setOnClickListener(v->chooseTarget(false));targets.addView(targetMuse,new LinearLayout.LayoutParams(0,dp(52),1));
@@ -126,11 +145,27 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams xp=new LinearLayout.LayoutParams(0,dp(52),1);xp.leftMargin=dp(10);targets.addView(targetXiao,xp);
         add(xiaoCard,targets,10);
         xiaoStateText=text("小智状态：等待连接",14,INK,true);add(xiaoCard,xiaoStateText,14);
-        xiaoSourcesText=text("",13,MUTED,false);add(xiaoCard,xiaoSourcesText,6);
+        xiaoPanel=new LinearLayout(this);
+        xiaoPanel.setOrientation(LinearLayout.VERTICAL);add(xiaoCard,xiaoPanel,10);
+        xiaoReplyText=text("",16,INK,false);
+        xiaoReplyText.setTextIsSelectable(true);
+        xiaoReplyText.setPadding(dp(14),dp(12),dp(14),dp(12));
+        xiaoReplyText.setBackground(background(0xfff6f3fc,14));
+        add(xiaoPanel,xiaoReplyText,6);
+        add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
+        add(xiaoPanel,text("在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
+        Button console=button("打开小智控制台",false);
+        console.setOnClickListener(v->openXiaoConsole());add(xiaoPanel,console,12);
+        reloadXiao=button("重新连接小智",true);
+        reloadXiao.setOnClickListener(v->{
+            BridgeService.xiaoReload.incrementAndGet();
+            Toast.makeText(this,"已请求刷新小智配置，对话中会等到本轮结束",Toast.LENGTH_SHORT).show();
+        });add(xiaoPanel,reloadXiao,8);
+        xiaoSourcesText=text("",13,MUTED,false);add(xiaoPanel,xiaoSourcesText,12);
         xiaoNews=new CheckBox(this);xiaoNews.setText("允许小智联网搜索（回复可能引用网络结果）");xiaoNews.setTextSize(14);xiaoNews.setTextColor(INK);
         xiaoNews.setOnCheckedChangeListener((b,checked)->getSharedPreferences("passport_ai",0).edit().putBoolean("news",checked).apply());
-        add(xiaoCard,xiaoNews,10);
-        add(xiaoCard,text("选择“小智官方”后，首次说话会在本页显示绑定码；请到 xiaozhi.me 控制台添加这台 Passport。录音只会在手机与小智服务之间传输，不再同时交给 Muse。",13,MUTED,false),8);
+        add(xiaoPanel,xiaoNews,10);
+        add(xiaoPanel,text("首次使用时，如上方出现绑定码，请在小智控制台添加设备。实际模型以控制台为准。",13,MUTED,false),8);
         LinearLayout device=card(box,16);
         add(device,text("你的 Passport",13,MUTED,true),0);deviceName=text("",17,INK,true);add(device,deviceName,10);
         choose=button("选择设备",false);choose.setOnClickListener(v->prepare(false));add(device,choose,14);

@@ -30,7 +30,8 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.33"
+DEFAULT_CLIENT_VERSION = "1.0.34"
+HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
@@ -196,8 +197,26 @@ class XiaoClient:
         if not self.client:
             self.client = uuid.uuid5(uuid.NAMESPACE_URL,
                                      "muse-passport:" + raw_device).hex
-        self.log("xiao identity raw=%s mac=%s client=%s" % (
-            raw_device[:48], self.device, self.client[:12]))
+        self.log("xiao identity prepared")
+
+    def online(self):
+        return bool(self.channel is not None and self.hello_event and self.hello_event.is_set()
+                    and self.closed_event and not self.closed_event.is_set())
+
+    def busy(self):
+        return bool((self.current_turn and not self.current_turn["ended"])
+                    or (self.finish_task and not self.finish_task.done()) or self.turn_lock.locked())
+
+    async def reload_config(self):
+        # Called only by the explicit console-reconnect action, never during a turn.
+        async with self.connect_lock:
+            if self.busy():
+                return False
+            self.status("正在重新读取小智控制台配置…")
+            self.config_at = 0
+            self.websocket_url = self.token = self.activation = self.session_id = ""
+            await self._drop_locked()
+            return True
 
     def enabled(self):
         try:
@@ -213,7 +232,10 @@ class XiaoClient:
 
     def status(self, text):
         try:
-            self.callbacks.xiaoStatus(str(text))
+            if hasattr(self.callbacks, "xiaoStateFor"):
+                self.callbacks.xiaoStateFor(str(text), self.connection_epoch)
+            else:
+                self.callbacks.xiaoStatus(str(text))
         except Exception:
             pass
 
@@ -270,19 +292,12 @@ class XiaoClient:
                 result = json.loads(raw)
             except Exception as error:
                 last_error = error
-                self.log("xiao ota %s transport=%s" % (host, str(error)[:100]))
+                self.log("xiao ota %s transport=%s" % (host, type(error).__name__))
                 continue
             status = int(result.get("status", 0))
             if status != 200:
-                detail = ""
-                try:
-                    parsed = json.loads(result.get("body") or "{}")
-                    if isinstance(parsed, dict):
-                        detail = str(parsed.get("error") or parsed.get("message") or "")[:80]
-                except Exception:
-                    pass
-                self.log("xiao ota %s status=%d detail=%s" % (host, status, detail))
-                last_error = XiaoError("HTTP %d%s" % (status, ("（%s）" % detail) if detail else ""))
+                self.log("xiao ota %s status=%d" % (host, status))
+                last_error = XiaoError("小智配置请求 HTTP %d" % status)
                 continue
             try:
                 payload = json.loads(result.get("body") or "{}")
@@ -303,6 +318,9 @@ class XiaoClient:
                 ws_token = str(websocket.get("token") or "")
             elif isinstance(websocket, str):
                 ws_url = websocket
+            if self.activation:
+                self.status("小智待绑定 · 绑定码 %s（请到 xiaozhi.me 添加设备）" % self.activation)
+                raise XiaoBindError("请在小智控制台绑定设备")
             if ws_url.startswith("wss://"):
                 self.websocket_url = ws_url
                 self.token = ws_token
@@ -310,10 +328,6 @@ class XiaoClient:
                 self.log("xiao ota %s ok ws_host=%s token=%s" % (
                     host, urlsplit(ws_url).hostname or "", "yes" if ws_token else "no"))
                 return
-            if self.activation:
-                self.status("小智待绑定 · 绑定码 %s（请到 xiaozhi.me 添加设备）" % self.activation)
-                raise XiaoBindError(
-                    "小智尚未绑定，请在 xiaozhi.me 控制台添加设备，绑定码 %s" % self.activation)
             last_error = XiaoError("响应缺少小智服务地址")
         if isinstance(last_error, XiaoError):
             raise last_error
@@ -351,8 +365,7 @@ class XiaoClient:
 
     async def ensure_connected(self):
         async with self.connect_lock:
-            if (self.channel is not None and self.closed_event is not None
-                    and not self.closed_event.is_set()):
+            if self.online():
                 return
             await self._drop_locked()
             self.status("正在连接小智…")
@@ -377,7 +390,7 @@ class XiaoClient:
                         self.callbacks.xiaoOpen, self.websocket_url, compact(headers))
                 except Exception as error:
                     text = str(error)
-                    self.log("xiao ws open attempt=%d error=%s" % (attempt, text[:120]))
+                    self.log("xiao ws open attempt=%d error=%s" % (attempt, self._friendly_open_error(text)))
                     if attempt == 0 and ("HTTP_401" in text.upper()
                                          or "HTTP_403" in text.upper()):
                         self.config_at = 0
@@ -403,14 +416,17 @@ class XiaoClient:
                     await self._drop_locked()
                     continue
                 try:
-                    await asyncio.wait_for(self.hello_event.wait(), 8)
+                    await asyncio.wait_for(self.hello_event.wait(), HELLO_TIMEOUT)
                 except asyncio.TimeoutError:
-                    pass
+                    last_error = XiaoError("小智握手超时，未收到服务确认")
+                    await self._drop_locked()
+                    continue
                 if closed.is_set():
                     last_error = XiaoError("小智连接被服务关闭，请稍后重试")
                     await self._drop_locked()
                     continue
-                self.status("小智已在线 · 选中后按住 OK 说话")
+                self.last_error = ""
+                self.status("小智已在线 · 按住 OK 说话")
                 return
             raise last_error or XiaoError("小智连接失败，请稍后重试")
 
@@ -433,8 +449,8 @@ class XiaoClient:
             except Exception as error:
                 if self.stopping:
                     break
-                self.last_error = str(error)
-                self.log("xiao keeper error=%s" % self.last_error[:160])
+                self.last_error = str(error) if isinstance(error, XiaoError) else "网络异常，请检查手机网络"
+                self.log("xiao keeper error=%s" % type(error).__name__)
                 if not self.activation:
                     self.status("小智连接失败：%s" % self.last_error[:56])
                 await asyncio.sleep(8)
@@ -453,6 +469,8 @@ class XiaoClient:
                     continue
                 kind = event.get("type")
                 if kind == "hello":
+                    if event.get("transport", "websocket") != "websocket":
+                        break
                     self.session_id = str(event.get("session_id") or self.session_id
                                           or uuid.uuid4().hex)
                     if self.hello_event is not None:
@@ -484,6 +502,8 @@ class XiaoClient:
             if self.channel is channel:
                 self.channel = None
                 closed.set()
+                if self.hello_event is not None:
+                    self.hello_event.set()
                 queue = self.turn_queue
                 if queue is not None:
                     try:
@@ -764,6 +784,8 @@ class XiaoClient:
         })
         self.reply_texts[reply_id] = reply
         self.reply_texts[turn["note_id"]] = reply
+        if hasattr(self.callbacks, "xiaoReplyText"):
+            self.callbacks.xiaoReplyText(reply, self.connection_epoch)
         self.status("小智已回复 · 可在 Passport 上翻阅")
 
     def _store_reply(self, turn, text):

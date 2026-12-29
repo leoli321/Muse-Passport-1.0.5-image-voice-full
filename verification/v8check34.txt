@@ -1,0 +1,7 @@
+test_real_delta_reply_survives_phone_cache_and_firmware_parser (test_firmware_reply.FirmwareReplyTest.test_real_delta_reply_survives_phone_cache_and_firmware_parser) ... ok
+test_board_reads_xiao_text_and_matches_voice_note (test_xiao_firmware.XiaoFirmwareTest.test_board_reads_xiao_text_and_matches_voice_note) ... ok
+
+----------------------------------------------------------------------
+Ran 2 tests in 10.196s
+
+OK

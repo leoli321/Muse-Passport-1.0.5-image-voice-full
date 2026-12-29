@@ -25,6 +25,10 @@ public final class BridgeService extends Service {
     public static volatile String status="尚未连接";
     public static volatile String xiaoState="等待连接";
     public static volatile String xiaoSources="";
+    public static volatile String xiaoReply="";
+    public static volatile boolean passportLinked;
+    public static final java.util.concurrent.atomic.AtomicInteger xiaoReload =
+            new java.util.concurrent.atomic.AtomicInteger();
     public static volatile boolean running;
     private HandlerThread thread;
     private Handler handler;
@@ -147,7 +151,7 @@ public final class BridgeService extends Service {
             long generation=epoch;
             python.execute(() -> {
                 try {
-                    PyObject b=Python.getInstance().getModule("passport_bridge").callAttr("Bridge",BridgeService.this,newNetwork,generation);
+                    PyObject b=Python.getInstance().getModule("xiao_bridge").callAttr("Bridge",BridgeService.this,newNetwork,generation);
                     handler.post(() -> {
                         if (generation!=epoch || stopping) { python.execute(() -> b.callAttr("stop")); newNetwork.close(); return; }
                         backend=b; enqueue(BridgeProtocol.HELLO,0,new byte[0],null,null);
@@ -174,6 +178,7 @@ public final class BridgeService extends Service {
             enqueue(BridgeProtocol.ACK,m.sequence(),new byte[0],null,null);
             if (m.type()==BridgeProtocol.CREDENTIALS) {
                 JSONObject info=new JSONObject(new String(m.body(),StandardCharsets.UTF_8));
+                passportLinked=true;
                 sdkTokenConfigured=info.optBoolean("sdk_token_configured",false);
                 sdkSettingsSupported=info.optBoolean("sdk_settings",false);
                 speechSupported="opus-16000-60-v1".equals(info.optString("reply_speech")) && mtu>=140;
@@ -344,6 +349,15 @@ public final class BridgeService extends Service {
     public boolean xiaoSearch() {
         return getSharedPreferences("passport_ai",0).getBoolean("news",false);
     }
+    public int xiaoReloadId() { return xiaoReload.get(); }
+    public void xiaoStateFor(String text, long connection) {
+        handler.post(() -> { if (connection==epoch && !stopping) xiaoStatus(text); });
+    }
+    public void xiaoReplyText(String text, long connection) {
+        handler.post(() -> {
+            if (connection==epoch && !stopping) xiaoReply=text==null?"":text;
+        });
+    }
     public void xiaoStatus(String text) {
         xiaoState=text==null?"":text;
     }
@@ -365,6 +379,7 @@ public final class BridgeService extends Service {
     }
     private void clearConnection() {
         speechSupported=false; speechFollowSupported=false; speech.stop();
+        passportLinked=false; xiaoReply="";
         xiaoState="蓝牙已断开，等待重连"; xiaoSources="";
         epoch++; stopScan(); subscribed=false; rx=null; protocol.reset();
         sdkSettingsSupported=false;

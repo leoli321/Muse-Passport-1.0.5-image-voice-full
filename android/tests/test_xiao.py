@@ -4,7 +4,8 @@ import struct
 import time
 import unittest
 
-from passport_bridge import (Bridge, CREDENTIALS, DATA, ERROR, OPEN, RESPONSE, TOKENS)
+from xiao_bridge import Bridge
+from passport_bridge import (READY, CREDENTIALS, DATA, ERROR, OPEN, RESPONSE, TOKENS)
 from test_backend import PACE, KNOWN_VM, RATE_LIMIT
 import xz_companion
 
@@ -152,7 +153,9 @@ class XiaoTest(unittest.TestCase):
         self.assertTrue(any("小智已在线" in s for s in callbacks.xiao_status))
         self.assertTrue(any("401" in s for s in callbacks.status))
         # The Muse connection failed and stopped, but the Xiao bridge is alive.
-        callbacks.wait(ERROR)
+        # The real firmware requires a READY packet before it opens a stream.
+        callbacks.wait(READY)
+        self.assertFalse(bridge._muse_ready)
         # 1. Recording goes to Xiao only, acknowledged with a synthetic note id.
         bridge.feed(OPEN, 7, b'{"verb":"POST","path":"/chat/stream","audio":"ima-adpcm-16000-v1","end":false}')
         response = callbacks.wait(RESPONSE, 7)

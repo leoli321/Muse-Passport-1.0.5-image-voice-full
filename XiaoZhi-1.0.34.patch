@@ -1,0 +1,779 @@
+diff --git a/android/XIAOZHI-1.0.34.md b/android/XIAOZHI-1.0.34.md
+new file mode 100644
+index 0000000..d2ddd89
+--- /dev/null
++++ b/android/XIAOZHI-1.0.34.md
+@@ -0,0 +1,36 @@
++# Passport 小智 1.0.34 独立测试版
++
++基线为 Muse-Passport 的 9523a34 提交。此版用于 Android 8.0 以上的 ARM64 手机。独立包名为 `ai.muse.passport.xztest.lab`，使用本地测试签名。可以和 1.0.33 并存。新包不读取旧版应用私有设置，不用卸载旧版或重刷固件。
++
++## 在手机上使用
++
++1. 打开「Passport 小智 1.0.34」，选择「小智官方」。如果旧伴侣正在占用板子，测试时需先让旧伴侣释放蓝牙连接。保留系统配对。
++2. 点「选择设备」，选中自己的 MuseGadget 设备，再点「连接 Passport」。按系统提示允许附近设备权限。
++3. 如出现小智绑定码，在 [小智控制台](https://xiaozhi.me/console/) 添加设备，确认对应的智能体。请勿把绑定码发给他人。
++4. 在控制台选择该智能体可用的 DeepSeek 或千问模型并保存。回到手机点「重新连接小智」。等显示「小智已在线」后，在板子上按住 OK 说话，松开发送。
++5. 手机显示最近一次小智回答，板子沿用原来的文字翻页和朗读。切换对话服务从下一次录音生效。小智配置刷新会等当前对话结束，重新获取 OTA 配置并建立 WebSocket。平台实际使用的模型以控制台为准，握手成功只能确认服务在线。
++
++## 本次范围
++
++- 小智独立处理板子的 READY 信号。选中小智时，Muse 登录错误不会向板子发送取消全部请求的指令。小智订阅与 Muse 认证互不等待。
++- 小智 WebSocket 首次返回 401 或 403 后重新请求 OTA，重试一次。收到绑定码时先显示绑定提示。静默连接不会显示在线。
++- 现有 Muse 认证、凭据刷新、对话模块和 ESP32 源码保持基线版本。若单独使用 Muse 时仍遇到 401，此测试版不会更改 Muse 认证结果。未触碰手机里的旧应用。
++- 小智录音仅发给选定的服务。文字在手机本次连接的内存中显示，蓝牙断开即清除。联网搜索沿用可选开关。
++
++## 构建和验证
++
++源码包包含 Android 项目、Linux 协议依赖、共享 Opus 源码、相关固件源文件和相对基线的补丁。使用已有源码时可从 9523a34 执行 `git apply --check XiaoZhi-1.0.34.patch` 再执行 `git apply XiaoZhi-1.0.34.patch`。完整源码已经包含改动，无需再次应用补丁。标准工程在 android 目录执行 `gradlew.bat :app:assembleDebug`，需要 Android SDK 36、JDK 17、Python 3.13、NDK 27.2 和可用的 Gradle 依赖。请自行保管本地调试签名。
++
++交付的 APK 使用 Android SDK 工具重编译 Java 和资源，复用经 SHA-256 核对的 1.0.33 APK 中的原生库及 Chaquopy 运行环境。已核对 Python 模块、资产哈希、16 KB 对齐及 v2/v3 签名。原始 Muse 字节码与 1.0.33 相同。未包含任何签名私钥。
++
++## 验证记录
++
++小智专项 12 项通过，含实际固件文本解析器对中文回复及录音编号的校验。使用 9523a34 原始固件解析器时，全套 103 项中 102 项通过。原有图片用例 test_firmware_reply 依赖支持图片的固件解析器，其 row_t 应包含 image 字段。9523a34 的基础解析器缺少此字段。
++
++另在独立目录使用本项目提交 5eb7e6f 的 patch/reply-image-v8.patch，仅为测试应用其中 muse_chat_link.c 的差异。该解析器和本地支持图片的固件源码一致。未改测试断言，原有图片用例和新增小智中文回复用例均通过。两轮测试覆盖的 104 个不同用例均有成功记录。图片测试验证图片标志从手机缓存传递到固件解析器，实际 LCD 显示仍以实机为准。交付 APK 未改动图片处理模块，也没有修改或刷写板子固件。
++
++测试使用模拟服务和本地编译的固件解析器，没有向云端发送用户录音。尚未安装本次 APK 进行实机验证。基线 Muse 组件仍使用其原有版本标识。
++
++## 复现小智专项
++
++在具备 C 编译器、Python 3.11 或更高版本和 cryptography 的环境下，从 android 目录把 app/src/main/python、../linux/src 和 tests 加入 PYTHONPATH，运行 `python -m unittest test_xiao test_xiao_route test_xiao_firmware -v`。源码包中 compatibility/v8 保存了用于单独对照测试的图片版解析器，不会被 Android 构建脚本自动应用。
+diff --git a/android/app/build.gradle b/android/app/build.gradle
+index 51a5d87..c85208d 100644
+--- a/android/app/build.gradle
++++ b/android/app/build.gradle
+@@ -11,8 +11,8 @@ android {
+         applicationId 'ai.muse.passport.xztest'
+         minSdk 26
+         targetSdk 35
+-        versionCode 39
+-        versionName '1.0.33-xz-test'
++        versionCode 40
++        versionName '1.0.34-xz-test'
+         ndk { abiFilters 'arm64-v8a' }
+         externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
+     }
+@@ -27,6 +27,7 @@ android {
+         }
+     }
+     buildTypes {
++        debug { applicationIdSuffix '.lab' }
+         release {
+             debuggable false
+             minifyEnabled false // Chaquopy calls Java/Python by reflection.
+diff --git a/android/app/src/main/java/ai/muse/passport/BridgeService.java b/android/app/src/main/java/ai/muse/passport/BridgeService.java
+index d07aad5..246c00b 100644
+--- a/android/app/src/main/java/ai/muse/passport/BridgeService.java
++++ b/android/app/src/main/java/ai/muse/passport/BridgeService.java
+@@ -25,6 +25,10 @@ public final class BridgeService extends Service {
+     public static volatile String status="尚未连接";
+     public static volatile String xiaoState="等待连接";
+     public static volatile String xiaoSources="";
++    public static volatile String xiaoReply="";
++    public static volatile boolean passportLinked;
++    public static final java.util.concurrent.atomic.AtomicInteger xiaoReload =
++            new java.util.concurrent.atomic.AtomicInteger();
+     public static volatile boolean running;
+     private HandlerThread thread;
+     private Handler handler;
+@@ -147,7 +151,7 @@ public final class BridgeService extends Service {
+             long generation=epoch;
+             python.execute(() -> {
+                 try {
+-                    PyObject b=Python.getInstance().getModule("passport_bridge").callAttr("Bridge",BridgeService.this,newNetwork,generation);
++                    PyObject b=Python.getInstance().getModule("xiao_bridge").callAttr("Bridge",BridgeService.this,newNetwork,generation);
+                     handler.post(() -> {
+                         if (generation!=epoch || stopping) { python.execute(() -> b.callAttr("stop")); newNetwork.close(); return; }
+                         backend=b; enqueue(BridgeProtocol.HELLO,0,new byte[0],null,null);
+@@ -174,6 +178,7 @@ public final class BridgeService extends Service {
+             enqueue(BridgeProtocol.ACK,m.sequence(),new byte[0],null,null);
+             if (m.type()==BridgeProtocol.CREDENTIALS) {
+                 JSONObject info=new JSONObject(new String(m.body(),StandardCharsets.UTF_8));
++                passportLinked=true;
+                 sdkTokenConfigured=info.optBoolean("sdk_token_configured",false);
+                 sdkSettingsSupported=info.optBoolean("sdk_settings",false);
+                 speechSupported="opus-16000-60-v1".equals(info.optString("reply_speech")) && mtu>=140;
+@@ -344,6 +349,15 @@ public final class BridgeService extends Service {
+     public boolean xiaoSearch() {
+         return getSharedPreferences("passport_ai",0).getBoolean("news",false);
+     }
++    public int xiaoReloadId() { return xiaoReload.get(); }
++    public void xiaoStateFor(String text, long connection) {
++        handler.post(() -> { if (connection==epoch && !stopping) xiaoStatus(text); });
++    }
++    public void xiaoReplyText(String text, long connection) {
++        handler.post(() -> {
++            if (connection==epoch && !stopping) xiaoReply=text==null?"":text;
++        });
++    }
+     public void xiaoStatus(String text) {
+         xiaoState=text==null?"":text;
+     }
+@@ -365,6 +379,7 @@ public final class BridgeService extends Service {
+     }
+     private void clearConnection() {
+         speechSupported=false; speechFollowSupported=false; speech.stop();
++        passportLinked=false; xiaoReply="";
+         xiaoState="蓝牙已断开，等待重连"; xiaoSources="";
+         epoch++; stopScan(); subscribed=false; rx=null; protocol.reset();
+         sdkSettingsSupported=false;
+diff --git a/android/app/src/main/java/ai/muse/passport/MainActivity.java b/android/app/src/main/java/ai/muse/passport/MainActivity.java
+index ea99cd0..2d2ec57 100644
+--- a/android/app/src/main/java/ai/muse/passport/MainActivity.java
++++ b/android/app/src/main/java/ai/muse/passport/MainActivity.java
+@@ -22,7 +22,9 @@ public final class MainActivity extends Activity {
+     private static final int INK=0xff251d35, MUTED=0xff786c87, PURPLE=0xff7551bf;
+     private final Handler tick=new Handler(Looper.getMainLooper());
+     private TextView state,deviceName,stateHint,settingsState;
+-    private TextView xiaoStateText,xiaoSourcesText;
++    private TextView xiaoStateText,xiaoSourcesText,xiaoReplyText;
++    private LinearLayout xiaoPanel;
++    private Button reloadXiao;
+     private Button targetMuse,targetXiao;
+     private CheckBox xiaoNews;
+     private Button settings;
+@@ -45,7 +47,16 @@ public final class MainActivity extends Activity {
+         settingsState.setText(BridgeService.sdkSettingsStatus);
+         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
+         boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
+-        xiaoStateText.setText("小智状态："+BridgeService.xiaoState);
++        xiaoStateText.setText(BridgeService.xiaoState);
++        xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
++        reloadXiao.setEnabled(BridgeService.passportLinked);
++        String last=BridgeService.xiaoReply;
++        xiaoReplyText.setVisibility(last.isEmpty()?View.GONE:View.VISIBLE);
++        if (!last.contentEquals(xiaoReplyText.getText())) xiaoReplyText.setText(last);
++        if(xiao) {
++            state.setText(BridgeService.passportLinked?"Passport 蓝牙已连接":BridgeService.status);
++            stateHint.setText(BridgeService.passportLinked?"当前使用小智，按住 OK 说话。":"请先连接 Passport。");
++        }
+         xiaoSourcesText.setText(BridgeService.xiaoSources.isEmpty()?"小智联网搜索：在下方勾选后生效":BridgeService.xiaoSources);
+         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
+         boolean news=getSharedPreferences("passport_ai",0).getBoolean("news",false);
+@@ -85,6 +96,14 @@ public final class MainActivity extends Activity {
+     private void chooseTarget(boolean xiao) {
+         getSharedPreferences("passport_ai",0).edit().putBoolean("xiaozhi",xiao).apply();
+         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
++        xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
++    }
++    private void openXiaoConsole() {
++        try {
++            startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://xiaozhi.me/console/")));
++        } catch (ActivityNotFoundException e) {
++            Toast.makeText(this,"请用浏览器打开 xiaozhi.me 控制台",Toast.LENGTH_LONG).show();
++        }
+     }
+     private Button button(String value,boolean primary) {
+         Button b=new Button(this);b.setText(value);b.setAllCaps(false);b.setTextSize(16);
+@@ -108,8 +127,8 @@ public final class MainActivity extends Activity {
+         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
+         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
+         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
+-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 语音伴侣",14,MUTED,false));hero.addView(title);add(box,hero,0);
+-        add(box,text("让 Passport 通过蓝牙使用手机网络，随时与 Muse 对话。",16,MUTED,false),24);
++        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.34",14,MUTED,false));hero.addView(title);add(box,hero,0);
++        add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
+         LinearLayout connection=card(box,24);
+         add(connection,text("连接状态",13,MUTED,true),0);
+         state=text(BridgeService.status,20,INK,true);add(connection,state,12);
+@@ -117,8 +136,8 @@ public final class MainActivity extends Activity {
+         connect=button("连接 Passport",true);connect.setOnClickListener(v->prepare(true));add(connection,connect,20);
+         disconnect=button("断开连接",false);disconnect.setOnClickListener(v->stopService(new Intent(this,BridgeService.class)));add(connection,disconnect,20);
+         LinearLayout xiaoCard=card(box,16);
+-        add(xiaoCard,text("同时连接 Muse 和小智",18,INK,true),0);
+-        add(xiaoCard,text("两路连接互不等待：Muse 凭据异常时小智仍可在线。每次按住 OK 的录音只发送给下面选中的服务，不会被两边重复接收。",14,MUTED,false),10);
++        add(xiaoCard,text("对话服务",18,INK,true),0);
++        add(xiaoCard,text("切换从下一次录音生效。每次录音只发送给所选服务。",14,MUTED,false),10);
+         add(xiaoCard,text("按住 OK 时使用",13,MUTED,true),14);
+         LinearLayout targets=new LinearLayout(this);targets.setOrientation(LinearLayout.HORIZONTAL);
+         targetMuse=button("Muse",false);targetMuse.setOnClickListener(v->chooseTarget(false));targets.addView(targetMuse,new LinearLayout.LayoutParams(0,dp(52),1));
+@@ -126,11 +145,27 @@ public final class MainActivity extends Activity {
+         LinearLayout.LayoutParams xp=new LinearLayout.LayoutParams(0,dp(52),1);xp.leftMargin=dp(10);targets.addView(targetXiao,xp);
+         add(xiaoCard,targets,10);
+         xiaoStateText=text("小智状态：等待连接",14,INK,true);add(xiaoCard,xiaoStateText,14);
+-        xiaoSourcesText=text("",13,MUTED,false);add(xiaoCard,xiaoSourcesText,6);
++        xiaoPanel=new LinearLayout(this);
++        xiaoPanel.setOrientation(LinearLayout.VERTICAL);add(xiaoCard,xiaoPanel,10);
++        xiaoReplyText=text("",16,INK,false);
++        xiaoReplyText.setTextIsSelectable(true);
++        xiaoReplyText.setPadding(dp(14),dp(12),dp(14),dp(12));
++        xiaoReplyText.setBackground(background(0xfff6f3fc,14));
++        add(xiaoPanel,xiaoReplyText,6);
++        add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
++        add(xiaoPanel,text("在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
++        Button console=button("打开小智控制台",false);
++        console.setOnClickListener(v->openXiaoConsole());add(xiaoPanel,console,12);
++        reloadXiao=button("重新连接小智",true);
++        reloadXiao.setOnClickListener(v->{
++            BridgeService.xiaoReload.incrementAndGet();
++            Toast.makeText(this,"已请求刷新小智配置，对话中会等到本轮结束",Toast.LENGTH_SHORT).show();
++        });add(xiaoPanel,reloadXiao,8);
++        xiaoSourcesText=text("",13,MUTED,false);add(xiaoPanel,xiaoSourcesText,12);
+         xiaoNews=new CheckBox(this);xiaoNews.setText("允许小智联网搜索（回复可能引用网络结果）");xiaoNews.setTextSize(14);xiaoNews.setTextColor(INK);
+         xiaoNews.setOnCheckedChangeListener((b,checked)->getSharedPreferences("passport_ai",0).edit().putBoolean("news",checked).apply());
+-        add(xiaoCard,xiaoNews,10);
+-        add(xiaoCard,text("选择“小智官方”后，首次说话会在本页显示绑定码；请到 xiaozhi.me 控制台添加这台 Passport。录音只会在手机与小智服务之间传输，不再同时交给 Muse。",13,MUTED,false),8);
++        add(xiaoPanel,xiaoNews,10);
++        add(xiaoPanel,text("首次使用时，如上方出现绑定码，请在小智控制台添加设备。实际模型以控制台为准。",13,MUTED,false),8);
+         LinearLayout device=card(box,16);
+         add(device,text("你的 Passport",13,MUTED,true),0);deviceName=text("",17,INK,true);add(device,deviceName,10);
+         choose=button("选择设备",false);choose.setOnClickListener(v->prepare(false));add(device,choose,14);
+diff --git a/android/app/src/main/python/xiao_bridge.py b/android/app/src/main/python/xiao_bridge.py
+new file mode 100644
+index 0000000..c3055a6
+--- /dev/null
++++ b/android/app/src/main/python/xiao_bridge.py
+@@ -0,0 +1,98 @@
++"""XiaoZhi routing for the 1.0.33 Passport bridge. The Muse client is unchanged."""
++import asyncio
++import json
++
++from passport_bridge import Bridge as MuseBridge, ERROR, READY, OPEN, DATA, CANCEL
++
++
++class Bridge(MuseBridge):
++    def __init__(self, *args, **kwargs):
++        self._board_ready = False
++        self._muse_ready = False
++        self._route_lock = asyncio.Lock()
++        self._reload = 0
++        self._pending_reload = False
++        super().__init__(*args, **kwargs)
++
++    def _selected(self):
++        return self.xiao.available() and self.xiao.enabled()
++
++    async def _sync_xiao(self):
++        async with self._route_lock:
++            selected = self._selected()
++            # Pending history, reader and TTS requests must survive a Muse failure.
++            protect = self.xiao_mode and self.xiao.current_turn is not None
++            if (selected and self.xiao.online()) or protect:
++                if not self._board_ready:
++                    cap = bytes(self.callbacks.speechReady()) if hasattr(self.callbacks, "speechReady") else b""
++                    await super().emit(READY, 0, cap)
++                    self._board_ready = True
++            elif self._board_ready and not self._muse_ready:
++                await super().emit(ERROR, 0, b"XIAO OFFLINE")
++                self._board_ready = False
++
++    async def emit(self, kind, identifier, data):
++        if kind not in (READY, ERROR) or not self.xiao.available():
++            return await super().emit(kind, identifier, data)
++        async with self._route_lock:
++            self._muse_ready = kind == READY
++            if kind == ERROR and (self._selected() or self.xiao_mode):
++                # This error is for Muse only. It would drop all board requests.
++                return
++            if kind == READY and self._board_ready:
++                return
++            await super().emit(kind, identifier, data)
++            self._board_ready = kind == READY
++
++    async def _watch_xiao(self):
++        while not self.stopping:
++            if self.xiao.device:
++                if hasattr(self.callbacks, "xiaoReloadId"):
++                    serial = self.callbacks.xiaoReloadId()
++                    if serial != self._reload:
++                        self._reload = serial
++                        self._pending_reload = True
++                        if self.xiao.busy():
++                            self.xiao.status("本次对话结束后重新连接小智")
++                    if self._pending_reload and not self.xiao.busy():
++                        if await self.xiao.reload_config():
++                            self._pending_reload = False
++                await self._sync_xiao()
++            await asyncio.sleep(.25)
++
++    async def _reader(self):
++        if self.xiao.available():
++            if hasattr(self.callbacks, "xiaoReloadId"):
++                self._reload = self.callbacks.xiaoReloadId()
++            watcher = asyncio.create_task(self._watch_xiao())
++            try:
++                await super()._reader()
++            finally:
++                watcher.cancel()
++                await asyncio.gather(watcher, return_exceptions=True)
++        else:
++            await super()._reader()
++
++    async def _command(self, kind, identifier, data):
++        if kind == OPEN:
++            request = json.loads(data)
++            path = request.get("path", "")
++            local = path.partition("?")[0]
++            if local == "/chat/stream" and self._selected():
++                if request.get("verb") != "POST" or request.get("audio") != "ima-adpcm-16000-v1":
++                    raise ValueError("Unsupported XiaoZhi stream")
++                self.xiao_mode = True
++                note = self.xiao.begin(identifier)
++                await self._respond(identifier, json.dumps({"ok": True, "result": {"message_id": note}}).encode())
++                return
++            if local == "/chat/history" and self._selected() and not self.xiao_mode and not self._muse_ready:
++                await self._respond(identifier, self.xiao.history_page(path))
++                return
++        if kind in (DATA, CANCEL) and self.xiao_mode:
++            # Never pass a stale or misnumbered XiaoZhi audio chunk into Muse.
++            if kind == DATA:
++                self.xiao.feed(identifier, data)
++            else:
++                self.xiao.cancel(identifier)
++            return
++        await super()._command(kind, identifier, data)
+diff --git a/android/app/src/main/python/xz_companion.py b/android/app/src/main/python/xz_companion.py
+index 5a211ff..cecab4b 100644
+--- a/android/app/src/main/python/xz_companion.py
++++ b/android/app/src/main/python/xz_companion.py
+@@ -30,7 +30,8 @@ SITES = (
+     "https://api.xiaozhi.me/xiaozhi/ota/",
+ )
+ APP_VERSION = "1.0.5"
+-DEFAULT_CLIENT_VERSION = "1.0.33"
++DEFAULT_CLIENT_VERSION = "1.0.34"
++HELLO_TIMEOUT = 8
+ MAX_SAMPLES = 16000 * 30
+ SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+@@ -196,8 +197,26 @@ class XiaoClient:
+         if not self.client:
+             self.client = uuid.uuid5(uuid.NAMESPACE_URL,
+                                      "muse-passport:" + raw_device).hex
+-        self.log("xiao identity raw=%s mac=%s client=%s" % (
+-            raw_device[:48], self.device, self.client[:12]))
++        self.log("xiao identity prepared")
++
++    def online(self):
++        return bool(self.channel is not None and self.hello_event and self.hello_event.is_set()
++                    and self.closed_event and not self.closed_event.is_set())
++
++    def busy(self):
++        return bool((self.current_turn and not self.current_turn["ended"])
++                    or (self.finish_task and not self.finish_task.done()) or self.turn_lock.locked())
++
++    async def reload_config(self):
++        # Called only by the explicit console-reconnect action, never during a turn.
++        async with self.connect_lock:
++            if self.busy():
++                return False
++            self.status("正在重新读取小智控制台配置…")
++            self.config_at = 0
++            self.websocket_url = self.token = self.activation = self.session_id = ""
++            await self._drop_locked()
++            return True
+ 
+     def enabled(self):
+         try:
+@@ -213,7 +232,10 @@ class XiaoClient:
+ 
+     def status(self, text):
+         try:
+-            self.callbacks.xiaoStatus(str(text))
++            if hasattr(self.callbacks, "xiaoStateFor"):
++                self.callbacks.xiaoStateFor(str(text), self.connection_epoch)
++            else:
++                self.callbacks.xiaoStatus(str(text))
+         except Exception:
+             pass
+ 
+@@ -270,19 +292,12 @@ class XiaoClient:
+                 result = json.loads(raw)
+             except Exception as error:
+                 last_error = error
+-                self.log("xiao ota %s transport=%s" % (host, str(error)[:100]))
++                self.log("xiao ota %s transport=%s" % (host, type(error).__name__))
+                 continue
+             status = int(result.get("status", 0))
+             if status != 200:
+-                detail = ""
+-                try:
+-                    parsed = json.loads(result.get("body") or "{}")
+-                    if isinstance(parsed, dict):
+-                        detail = str(parsed.get("error") or parsed.get("message") or "")[:80]
+-                except Exception:
+-                    pass
+-                self.log("xiao ota %s status=%d detail=%s" % (host, status, detail))
+-                last_error = XiaoError("HTTP %d%s" % (status, ("（%s）" % detail) if detail else ""))
++                self.log("xiao ota %s status=%d" % (host, status))
++                last_error = XiaoError("小智配置请求 HTTP %d" % status)
+                 continue
+             try:
+                 payload = json.loads(result.get("body") or "{}")
+@@ -303,6 +318,9 @@ class XiaoClient:
+                 ws_token = str(websocket.get("token") or "")
+             elif isinstance(websocket, str):
+                 ws_url = websocket
++            if self.activation:
++                self.status("小智待绑定 · 绑定码 %s（请到 xiaozhi.me 添加设备）" % self.activation)
++                raise XiaoBindError("请在小智控制台绑定设备")
+             if ws_url.startswith("wss://"):
+                 self.websocket_url = ws_url
+                 self.token = ws_token
+@@ -310,10 +328,6 @@ class XiaoClient:
+                 self.log("xiao ota %s ok ws_host=%s token=%s" % (
+                     host, urlsplit(ws_url).hostname or "", "yes" if ws_token else "no"))
+                 return
+-            if self.activation:
+-                self.status("小智待绑定 · 绑定码 %s（请到 xiaozhi.me 添加设备）" % self.activation)
+-                raise XiaoBindError(
+-                    "小智尚未绑定，请在 xiaozhi.me 控制台添加设备，绑定码 %s" % self.activation)
+             last_error = XiaoError("响应缺少小智服务地址")
+         if isinstance(last_error, XiaoError):
+             raise last_error
+@@ -351,8 +365,7 @@ class XiaoClient:
+ 
+     async def ensure_connected(self):
+         async with self.connect_lock:
+-            if (self.channel is not None and self.closed_event is not None
+-                    and not self.closed_event.is_set()):
++            if self.online():
+                 return
+             await self._drop_locked()
+             self.status("正在连接小智…")
+@@ -377,7 +390,7 @@ class XiaoClient:
+                         self.callbacks.xiaoOpen, self.websocket_url, compact(headers))
+                 except Exception as error:
+                     text = str(error)
+-                    self.log("xiao ws open attempt=%d error=%s" % (attempt, text[:120]))
++                    self.log("xiao ws open attempt=%d error=%s" % (attempt, self._friendly_open_error(text)))
+                     if attempt == 0 and ("HTTP_401" in text.upper()
+                                          or "HTTP_403" in text.upper()):
+                         self.config_at = 0
+@@ -403,14 +416,17 @@ class XiaoClient:
+                     await self._drop_locked()
+                     continue
+                 try:
+-                    await asyncio.wait_for(self.hello_event.wait(), 8)
++                    await asyncio.wait_for(self.hello_event.wait(), HELLO_TIMEOUT)
+                 except asyncio.TimeoutError:
+-                    pass
++                    last_error = XiaoError("小智握手超时，未收到服务确认")
++                    await self._drop_locked()
++                    continue
+                 if closed.is_set():
+                     last_error = XiaoError("小智连接被服务关闭，请稍后重试")
+                     await self._drop_locked()
+                     continue
+-                self.status("小智已在线 · 选中后按住 OK 说话")
++                self.last_error = ""
++                self.status("小智已在线 · 按住 OK 说话")
+                 return
+             raise last_error or XiaoError("小智连接失败，请稍后重试")
+ 
+@@ -433,8 +449,8 @@ class XiaoClient:
+             except Exception as error:
+                 if self.stopping:
+                     break
+-                self.last_error = str(error)
+-                self.log("xiao keeper error=%s" % self.last_error[:160])
++                self.last_error = str(error) if isinstance(error, XiaoError) else "网络异常，请检查手机网络"
++                self.log("xiao keeper error=%s" % type(error).__name__)
+                 if not self.activation:
+                     self.status("小智连接失败：%s" % self.last_error[:56])
+                 await asyncio.sleep(8)
+@@ -453,6 +469,8 @@ class XiaoClient:
+                     continue
+                 kind = event.get("type")
+                 if kind == "hello":
++                    if event.get("transport", "websocket") != "websocket":
++                        break
+                     self.session_id = str(event.get("session_id") or self.session_id
+                                           or uuid.uuid4().hex)
+                     if self.hello_event is not None:
+@@ -484,6 +502,8 @@ class XiaoClient:
+             if self.channel is channel:
+                 self.channel = None
+                 closed.set()
++                if self.hello_event is not None:
++                    self.hello_event.set()
+                 queue = self.turn_queue
+                 if queue is not None:
+                     try:
+@@ -764,6 +784,8 @@ class XiaoClient:
+         })
+         self.reply_texts[reply_id] = reply
+         self.reply_texts[turn["note_id"]] = reply
++        if hasattr(self.callbacks, "xiaoReplyText"):
++            self.callbacks.xiaoReplyText(reply, self.connection_epoch)
+         self.status("小智已回复 · 可在 Passport 上翻阅")
+ 
+     def _store_reply(self, turn, text):
+diff --git a/android/app/src/main/res/values/strings.xml b/android/app/src/main/res/values/strings.xml
+index bba1c9c..7104078 100644
+--- a/android/app/src/main/res/values/strings.xml
++++ b/android/app/src/main/res/values/strings.xml
+@@ -1 +1 @@
+-<resources><string name="app_name">Muse Passport 测试</string></resources>
++<resources><string name="app_name">Passport 小智 1.0.34</string></resources>
+diff --git a/android/tests/test_xiao.py b/android/tests/test_xiao.py
+index 3513f89..d404cae 100644
+--- a/android/tests/test_xiao.py
++++ b/android/tests/test_xiao.py
+@@ -4,7 +4,8 @@ import struct
+ import time
+ import unittest
+ 
+-from passport_bridge import (Bridge, CREDENTIALS, DATA, ERROR, OPEN, RESPONSE, TOKENS)
++from xiao_bridge import Bridge
++from passport_bridge import (READY, CREDENTIALS, DATA, ERROR, OPEN, RESPONSE, TOKENS)
+ from test_backend import PACE, KNOWN_VM, RATE_LIMIT
+ import xz_companion
+ 
+@@ -152,7 +153,9 @@ class XiaoTest(unittest.TestCase):
+         self.assertTrue(any("小智已在线" in s for s in callbacks.xiao_status))
+         self.assertTrue(any("401" in s for s in callbacks.status))
+         # The Muse connection failed and stopped, but the Xiao bridge is alive.
+-        callbacks.wait(ERROR)
++        # The real firmware requires a READY packet before it opens a stream.
++        callbacks.wait(READY)
++        self.assertFalse(bridge._muse_ready)
+         # 1. Recording goes to Xiao only, acknowledged with a synthetic note id.
+         bridge.feed(OPEN, 7, b'{"verb":"POST","path":"/chat/stream","audio":"ima-adpcm-16000-v1","end":false}')
+         response = callbacks.wait(RESPONSE, 7)
+diff --git a/android/tests/test_xiao_firmware.py b/android/tests/test_xiao_firmware.py
+new file mode 100644
+index 0000000..5d55f45
+--- /dev/null
++++ b/android/tests/test_xiao_firmware.py
+@@ -0,0 +1,52 @@
++"""Exercise XiaoZhi history against the actual 1.0.33 Passport text parser."""
++import asyncio
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++from xz_companion import XiaoClient
++
++ROOT = Path(__file__).resolve().parents[2]
++
++
++class XiaoFirmwareTest(unittest.TestCase):
++    def test_board_reads_xiao_text_and_matches_voice_note(self):
++        source = (ROOT / "esp32/components/muse/muse_chat_link.c").read_text(encoding="utf8")
++        row = source[source.index("typedef struct {", source.index("/* The one row")):source.index("enum { RX_NOTE")]
++        parser = source[source.index("typedef struct {", source.index("/* ---- History pages")):source.index("/* A page in one frame")]
++        harness = """#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#define TEXT_MAX 1024
++""" + row + parser + """
++int main(void) {
++    char input[12288]; size_t n=fread(input,1,sizeof(input),stdin); row_t r;
++    if(!parse_page(input,n,&r) || !r.found || !r.ready) return 1;
++    if(strcmp(r.event,"message.assistant") || strcmp(r.msg,"xz-7-r")) return 2;
++    if(strcmp(r.reply_to,"xz-7") || r.seq!=3) return 3;
++    fwrite(r.text,1,strlen(r.text),stdout);
++    return 0;
++}
++"""
++        async def generate():
++            client = XiaoClient(object(), object())
++            client.begin(7)
++            turn = client.current_turn
++            turn["payload"] = bytes(640)
++            turn["ended"] = True
++            async def converse(pcm):
++                return "请回答", "已收到，小智回复。"
++            client.converse = converse
++            await client._finish(turn)
++            return client.history_page("/chat/history?limit=1&after_seq=2&caption=1")
++
++        response = asyncio.run(generate())
++        with tempfile.TemporaryDirectory() as out:
++            exe = Path(out) / "xiao"
++            file = exe.with_suffix(".c")
++            file.write_text(harness, encoding="utf8")
++            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(file), "-o", str(exe)], check=True)
++            received = subprocess.run([str(exe)], input=response, check=True, capture_output=True)
++            self.assertEqual(received.stdout.decode("utf8"), "已收到，小智回复。")
+diff --git a/android/tests/test_xiao_route.py b/android/tests/test_xiao_route.py
+new file mode 100644
+index 0000000..0b07332
+--- /dev/null
++++ b/android/tests/test_xiao_route.py
+@@ -0,0 +1,180 @@
++"""Offline tests for the XiaoZhi-only extension. No account or network used."""
++import asyncio
++import json
++import time
++import unittest
++from unittest.mock import patch
++
++import xz_companion
++from passport_bridge import CREDENTIALS, OPEN, DATA, READY, ERROR, RESPONSE, PACE, KNOWN_VM, RATE_LIMIT
++from xiao_bridge import Bridge
++from test_xiao import FakeChannel, Callbacks, XiaoNetwork
++
++
++def eventually(check, seconds=5):
++    deadline = time.monotonic()+seconds
++    while time.monotonic()<deadline:
++        if check():
++            return
++        time.sleep(.025)
++    raise AssertionError("condition timed out")
++
++
++class Device(Callbacks):
++    def __init__(self):
++        super().__init__()
++        self.packets, self.texts, self.connections = [], [], []
++        self.reload = 0
++
++    def sendMessage(self, kind, identifier, data):
++        self.packets.append((kind, identifier))
++        return super().sendMessage(kind, identifier, data)
++
++    def xiaoReloadId(self):
++        return self.reload
++
++    def xiaoReplyText(self, reply, epoch):
++        self.texts.append((reply, epoch))
++
++    def xiaoOpen(self, url, headers):
++        self.channel = FakeChannel()
++        self.connections.append(self.channel)
++        return super().xiaoOpen(url, headers)
++
++
++class Route(unittest.TestCase):
++    def setUp(self):
++        PACE.clear()
++        RATE_LIMIT.clear()
++        KNOWN_VM.clear()
++        self.device = Device()
++        self.net = XiaoNetwork()
++        self.bridge = self.device.bridge = Bridge(self.device, self.net, 42)
++        self.addCleanup(self.cleanup_bridge)
++
++    def cleanup_bridge(self):
++        self.bridge.stop()
++        self.bridge.thread.join(4)
++        self.assertFalse(self.bridge.thread.is_alive())
++        PACE.clear()
++        RATE_LIMIT.clear()
++        KNOWN_VM.clear()
++
++    def start(self, paired=True):
++        creds = {"device_id":"hatch-link:aa:bb:cc:dd:ee:ff", "node_id":"test-node"}
++        if paired:
++            creds.update(access_token="expired",refresh_token="hatch_refresh:old")
++        self.bridge.feed(CREDENTIALS, 0, json.dumps(creds).encode())
++        eventually(lambda:self.bridge.xiao.online())
++
++    def record(self):
++        self.bridge.feed(OPEN, 7, b'{"verb":"POST","path":"/chat/stream","audio":"ima-adpcm-16000-v1"}')
++        self.assertIn(b"xz-7",self.device.wait(RESPONSE, 7))
++
++    def finish(self):
++        import struct
++        block = struct.pack("<hBHI", 0, 0, 320, 0) + bytes(160)
++        self.bridge.feed(DATA, 7, bytes([0])+block)
++        self.bridge.feed(DATA, 7, bytes([1]))
++        eventually(lambda: self.device.texts)
++        self.assertEqual(self.device.texts, [("今天晴天。", 42)])
++
++    def test_no_muse_pairing_xiao_is_ready(self):
++        self.start(False)
++        self.device.wait(READY)
++        self.assertFalse(any("/fetch_vms" in c[1] for c in self.net.calls))
++        self.record()
++        self.finish()
++
++    def test_muse_auth_cannot_drop_xiao(self):
++        self.start()
++        self.device.wait(READY)
++        eventually(lambda: any("401" in x for x in self.device.status))
++        self.assertNotIn((ERROR, 0),self.device.packets)
++        self.assertFalse(any("aa:bb" in x for x in self.device.logs if "xiao" in x))
++
++    def test_switch_after_muse_failure_without_repairing(self):
++        self.device.xiao_on=False
++        self.start()
++        self.device.wait(ERROR)
++        self.assertNotIn((READY,0),self.device.packets)
++        self.device.xiao_on=True
++        self.device.wait(READY)
++        self.device.xiao_on=False
++        self.device.wait(ERROR)
++        self.assertEqual(len(self.device.connections),1)
++
++    def test_switch_mid_recording_preserves_current_route(self):
++        self.start()
++        self.device.wait(READY)
++        self.record()
++        self.device.xiao_on=False
++        time.sleep(.4)
++        self.finish()
++        self.assertEqual(len(self.device.channel.pcm),640)
++        self.assertNotIn((ERROR,0),self.device.packets)
++        self.assertEqual(len(self.device.connections),1)
++        self.assertFalse(any("chat/stream" in c[1] for c in self.net.calls))
++
++    def test_console_reload_defers_until_finished_and_obtains_new_config(self):
++        self.start()
++        self.device.wait(READY)
++        self.record()
++        self.device.reload+=1
++        time.sleep(.55)
++        self.assertEqual(len(self.device.connections),1)
++        self.finish()
++        eventually(lambda:len(self.device.connections)>1,6)
++        self.assertTrue(self.device.connections[0].closed)
++        self.assertEqual(sum("ota" in c[1] for c in self.net.calls),2)
++        self.assertEqual(sum("/fetch_vms" in c[1] for c in self.net.calls),1)
++        self.assertIsNone(self.device.connections[1].pcm)
++
++
++class Protocol(unittest.IsolatedAsyncioTestCase):
++    async def test_silent_socket_never_announces_online(self):
++        device, net=Device(), XiaoNetwork()
++        def silent(*args):
++            ch=FakeChannel()
++            ch.events.get_nowait()
++            return ch
++        device.xiaoOpen=silent
++        client=xz_companion.XiaoClient(device,net)
++        client.attach({"device_id":"aa:bb:cc:dd:ee:ff"})
++        with patch.object(xz_companion,"HELLO_TIMEOUT",.05):
++            with self.assertRaisesRegex(xz_companion.XiaoError,"握手超时"):
++                await client.ensure_connected()
++        self.assertFalse(client.online())
++        self.assertFalse(any("已在线" in x for x in device.xiao_status))
++        client.shutdown()
++
++    async def test_activation_takes_priority_over_websocket(self):
++        device, net=Device(), XiaoNetwork()
++        net.http=lambda *_:json.dumps({"status":200,"body":json.dumps({
++            "activation":{"code":"123456"}, "websocket":{"url":"wss://api.tenclass.net/xiaozhi/v1/"}})})
++        client=xz_companion.XiaoClient(device,net)
++        client.attach({"device_id":"aa:bb:cc:dd:ee:ff"})
++        with self.assertRaises(xz_companion.XiaoBindError):
++            await client.ensure_connected()
++        self.assertTrue(any("123456" in x for x in device.xiao_status))
++        self.assertFalse(any("123456" in x for x in device.logs))
++        self.assertFalse(device.connections)
++        client.shutdown()
++
++    async def test_xiao_websocket_401_fetches_new_ota_once(self):
++        device,net=Device(),XiaoNetwork()
++        attempts=[]
++        def connect(*args):
++            attempts.append(1)
++            if len(attempts)==1:
++                raise OSError("PASSPORT_XZ_HTTP_401")
++            return FakeChannel()
++        device.xiaoOpen=connect
++        client=xz_companion.XiaoClient(device,net)
++        client.attach({"device_id":"aa:bb:cc:dd:ee:ff"})
++        await client.ensure_connected()
++        self.assertTrue(client.online())
++        self.assertEqual(len(attempts),2)
++        self.assertEqual(len(net.calls),2)
++        await client._drop_locked()
++        client.shutdown()

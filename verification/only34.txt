@@ -1,0 +1,17 @@
+test_passport_hatch_link_id_becomes_mac (test_xiao.DeviceMacTest.test_passport_hatch_link_id_becomes_mac) ... ok
+test_plain_mac_is_kept_and_invalid_is_stable (test_xiao.DeviceMacTest.test_plain_mac_is_kept_and_invalid_is_stable) ... ok
+test_xiao_turn_works_while_muse_is_rejected_with_401 (test_xiao.XiaoTest.test_xiao_turn_works_while_muse_is_rejected_with_401) ... ok
+test_activation_takes_priority_over_websocket (test_xiao_route.Protocol.test_activation_takes_priority_over_websocket) ... ok
+test_silent_socket_never_announces_online (test_xiao_route.Protocol.test_silent_socket_never_announces_online) ... ok
+test_xiao_websocket_401_fetches_new_ota_once (test_xiao_route.Protocol.test_xiao_websocket_401_fetches_new_ota_once) ... ok
+test_console_reload_defers_until_finished_and_obtains_new_config (test_xiao_route.Route.test_console_reload_defers_until_finished_and_obtains_new_config) ... ok
+test_muse_auth_cannot_drop_xiao (test_xiao_route.Route.test_muse_auth_cannot_drop_xiao) ... ok
+test_no_muse_pairing_xiao_is_ready (test_xiao_route.Route.test_no_muse_pairing_xiao_is_ready) ... ok
+test_switch_after_muse_failure_without_repairing (test_xiao_route.Route.test_switch_after_muse_failure_without_repairing) ... ok
+test_switch_mid_recording_preserves_current_route (test_xiao_route.Route.test_switch_mid_recording_preserves_current_route) ... ok
+test_board_reads_xiao_text_and_matches_voice_note (test_xiao_firmware.XiaoFirmwareTest.test_board_reads_xiao_text_and_matches_voice_note) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 16.168s
+
+OK

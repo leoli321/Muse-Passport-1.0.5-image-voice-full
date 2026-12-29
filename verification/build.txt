@@ -1,0 +1,5 @@
+Base: 9523a34b1e29510165e87f289e8d0785ba2b62bb
+Local commit: 46a0c5c621888dc238845f2c12bd8361356340ed
+Package: ai.muse.passport.xztest.lab
+APK SHA-256: be51ba05fc4153667bb310d112e7214d7e24876ffe8db5d2d5ecc9500180f799
+APK v2/v3 signature verified.
