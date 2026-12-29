@@ -92,6 +92,7 @@ int main(void){
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 static int lock;
+static void *s_decoder=&lock;
 static uint32_t reader_generation;
 static void muse_passport_reader_speech_position(uint32_t generation,uint32_t offset){}
 static muse_speech_buffer_t buffer;

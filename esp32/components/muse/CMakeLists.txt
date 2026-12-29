@@ -43,7 +43,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_link.c"
         "muse_ble.c")
     if(CONFIG_MUSE_BOARD_FOLOTOY_PASSPORT)
-        list(APPEND srcs "muse_ui_passport.c" "passport_avatar.c" "fonts/passport_font_16.c")
+        list(APPEND srcs "muse_ui_passport.c" "passport_avatar.c" "fonts/passport_font_16.c" "muse_passport_image.c")
         list(APPEND embed "passport_avatar.rgb565")
     else()
         list(APPEND srcs "muse_ui.c")

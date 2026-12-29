@@ -17,11 +17,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define SPEECH_STACK 12288
+
 static SemaphoreHandle_t lock;
 static muse_speech_buffer_t buffer;
 static atomic_bool busy, stopped, started;
 static uint32_t next_session;
 static uint32_t reader_generation;
+static void *s_decoder;  /* allocated before the play task exists; play() owns it */
 static void put32(uint8_t *p, uint32_t n) { for (int i=0;i<4;i++) p[i]=n>>(8*i); }
 /* state: 0 ready, 1 playing, 2 drained, 3 cancelled, 4 failed before
  * playback (may restart), 5 failed after playback (must not switch voice). */
@@ -31,7 +34,8 @@ static bool feedback(uint32_t id, uint32_t limit, unsigned state) {
 }
 static void play(void *arg) {
     uint32_t id=(uint32_t)(uintptr_t)arg;
-    void *decoder=passport_opus_decoder_create();
+    void *decoder=s_decoder;
+    s_decoder=NULL;
     int16_t pcm[960];
     uint8_t packet[120];
     int64_t progress=esp_timer_get_time();
@@ -111,8 +115,9 @@ static void play(void *arg) {
     unsigned state=stopped || !muse_link_req_ready() || !muse_settings_speaker_on()?3:failed?5:2;
     feedback(id,0,state);
     passport_opus_decoder_destroy(decoder);
-    ESP_LOGI("reply_speech","frames=%u decode_peak_us=%lld stack_free=%u heap_largest=%u state=%u",
+    ESP_LOGI("reply_speech","frames=%u decode_peak_us=%lld stack_free=%u heap_free=%u heap_largest=%u state=%u",
         played_frames,(long long)decode_peak,(unsigned)uxTaskGetStackHighWaterMark(NULL),
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),state);
     xSemaphoreTake(lock,portMAX_DELAY); buffer.session=0; xSemaphoreGive(lock);
     muse_state_set_level(0);
@@ -134,8 +139,12 @@ void muse_speech_receive(const uint8_t *data,size_t len) {
 }
 bool muse_speech_request(const char *note,const char *message) {
     if (busy) return false;
-    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) return true;
-    if (!lock || next_session==UINT32_MAX) return true;
+    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) {
+        ESP_LOGI("reply_speech", "not requested: stopped=%d speaker_on=%d link_ready=%d",
+                 (int)stopped, (int)muse_settings_speaker_on(), (int)muse_link_speech_ready());
+        return true;
+    }
+    if (!lock || next_session==UINT32_MAX || s_decoder) return true;
     uint32_t id=++next_session;
     cJSON *request=cJSON_CreateObject();
     if (!request) return true;
@@ -145,16 +154,44 @@ bool muse_speech_request(const char *note,const char *message) {
     if (muse_link_speech_follow_ready()) cJSON_AddStringToObject(request,"speech_follow","source-v1");
     char *body=cJSON_PrintUnformatted(request); cJSON_Delete(request);
     if (!body) return true;
+    /* The Opus decoder is 18,340 bytes.  It used to be created inside the play
+     * task after a 24 KB task stack had taken the largest free block, so the
+     * allocation failed and every reply ended as frames=0 state=5 in ~2 ms.
+     * Allocate it first, then the smaller task stack. */
+    void *decoder=passport_opus_decoder_create();
+    if (!decoder) {
+        ESP_LOGW("reply_speech","decoder alloc failed: free=%u largest=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+        free(body);
+        muse_state_set_caption("朗读失败，请阅读文字");
+        return true;
+    }
+    s_decoder=decoder;
     xSemaphoreTake(lock,portMAX_DELAY); muse_speech_buffer_begin(&buffer,id); xSemaphoreGive(lock);
     reader_generation=muse_passport_reader_speech_begin(note,message);
     atomic_store(&started,false); atomic_store(&busy,true);
-    /* A decoder's scratch stack and state exist only during a reply. */
-    bool task_created=xTaskCreate(play,"reply_speech",24576,(void *)(uintptr_t)id,5,NULL)==pdPASS;
-    bool ok=task_created && muse_link_speech_send(13,body,strlen(body));
+    /* Decoding 60 ms frames peaks at 9.1 KB of stack (measured on a C3 build). */
+    bool task_created=xTaskCreate(play,"reply_speech",SPEECH_STACK,(void *)(uintptr_t)id,5,NULL)==pdPASS;
+    if (!task_created) {
+        s_decoder=NULL;
+        passport_opus_decoder_destroy(decoder);
+        atomic_store(&stopped,true);
+        atomic_store(&busy,false);
+        ESP_LOGW("reply_speech","task alloc failed: free=%u largest=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+        muse_state_set_caption("朗读失败，请阅读文字");
+        free(body);
+        return true;
+    }
+    ESP_LOGI("reply_speech","start session=%lu stack=%d free=%u largest=%u",(unsigned long)id,SPEECH_STACK,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
+    bool ok=muse_link_speech_send(13,body,strlen(body));
     free(body);
     if (!ok) {
         atomic_store(&stopped,true);
-        if (!task_created) atomic_store(&busy,false);
         muse_state_set_caption("朗读失败，请阅读文字");
     }
     return true;

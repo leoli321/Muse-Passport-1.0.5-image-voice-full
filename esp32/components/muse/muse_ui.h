@@ -52,3 +52,18 @@ void muse_ui_camera_hint(bool visible);
 
 /* Bench testing, from any task: streams the screen over USB serial. */
 void muse_ui_request_snapshot(void);
+
+/*
+ * Reply images on the portrait Passport UI. The picture is drawn straight to
+ * the panel by the caller, with the display lock held, inside this area (the
+ * reply text area; the text label is hidden meanwhile). enter() returns false
+ * when the screen is asleep or before the UI is up.
+ */
+#define MUSE_UI_PASSPORT_IMAGE_X 0
+#define MUSE_UI_PASSPORT_IMAGE_Y 108
+#define MUSE_UI_PASSPORT_IMAGE_W 240
+#define MUSE_UI_PASSPORT_IMAGE_H 161
+bool muse_ui_passport_image_enter(void);
+void muse_ui_passport_image_leave(void);
+/* Screen refreshes finished so far; tells when enter() has reached the panel. */
+uint32_t muse_ui_passport_refreshes(void);

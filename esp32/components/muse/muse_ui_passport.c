@@ -17,6 +17,7 @@
 #include "muse_link.h"
 #include "muse_menu.h"
 #include "muse_passport_reader.h"
+#include "muse_passport_image.h"
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_locale.h"
@@ -32,6 +33,10 @@ static int s_preview = -1;
 static int s_brightness = -1;
 static bool s_ready;
 static bool s_reader_visible;
+/* A reply image is drawn straight to the panel over the reply area; the text
+ * label stays hidden until the image module leaves (muse_ui_passport_image_leave). */
+static bool s_image_mode;
+static volatile uint32_t s_refreshes;
 static lv_font_t s_text_font;
 LV_FONT_DECLARE(passport_font_16);
 
@@ -87,6 +92,7 @@ static void frame(lv_timer_t *timer)
     static bool previous_menu;
     static int menu_probe;
     if (menu && !previous_menu) menu_probe = 10;
+    if (menu && !previous_menu && s_image_mode) muse_passport_image_hide();
     if (menu_probe && --menu_probe == 0) {
         ESP_LOGI(TAG, "menu stack free=%u heap=%u largest=%u",
                  (unsigned)uxTaskGetStackHighWaterMark(NULL),
@@ -108,24 +114,30 @@ static void frame(lv_timer_t *timer)
     bool reading = mode != MUSE_MODE_LISTENING && mode != MUSE_MODE_OFF
                 && muse_passport_reader_page(&page);
     bool changed;
-    if (reading) {
+    if (reading && !s_image_mode) {
         snprintf(caption, sizeof(caption), "%s", page.text);
         changed = strcmp(lv_label_get_text(s_reply), caption) != 0;
+    } else if (s_image_mode) {
+        changed = false;   /* the reply area belongs to the picture */
     } else {
         if (s_reader_visible) s_caption_version = UINT32_MAX;
         changed = muse_state_caption(caption, sizeof(caption), &s_caption_version);
     }
     s_reader_visible = reading;
+    /* A reply image owns rows 108-269: keep the avatar in its small reading
+     * corner even if the reader page is not up yet, so LVGL never paints the
+     * big face over the picture. */
+    bool small_face = reading || s_image_mode;
     static const lv_image_dsc_t *shown_avatar;
     if (!menu) {
         muse_mode_t avatar_mode = muse_speech_started() ? MUSE_MODE_SPEAKING : mode;
-        const lv_image_dsc_t *avatar = passport_avatar_frame(avatar_mode, reading, (unsigned)(now * 10), muse_state_level());
+        const lv_image_dsc_t *avatar = passport_avatar_frame(avatar_mode, small_face, (unsigned)(now * 10), muse_state_level());
         if (shown_avatar != avatar) { lv_image_set_src(s_face, avatar); shown_avatar = avatar; }
-        lv_obj_set_pos(s_face, reading ? 20 : 56, reading ? 49 : 71);
+        lv_obj_set_pos(s_face, small_face ? 20 : 56, small_face ? 49 : 71);
     }
     lv_obj_set_pos(s_reply, 20, reading ? 108 : 213);
     lv_obj_set_height(s_reply, reading ? 161 : 64);
-    lv_obj_set_flag(s_page_info, LV_OBJ_FLAG_HIDDEN, !reading);
+    lv_obj_set_flag(s_page_info, LV_OBJ_FLAG_HIDDEN, !reading || s_image_mode);
     if (changed) {
         uint32_t at = 0;
         while (caption[at]) {
@@ -137,7 +149,7 @@ static void frame(lv_timer_t *timer)
         }
         set_text(s_reply, caption);
     }
-    if (!reading && mode == MUSE_MODE_IDLE && !lv_label_get_text(s_reply)[0]) {
+    if (!reading && !s_image_mode && mode == MUSE_MODE_IDLE && !lv_label_get_text(s_reply)[0]) {
         set_text(s_reply, "按住 OK，和我说话吧");
     }
     muse_power_t power = muse_state_power();
@@ -173,6 +185,12 @@ static void frame(lv_timer_t *timer)
         set_text(s_footer, link == MUSE_LINK_UNPAIRED || link == MUSE_LINK_PAIRING
                  ? ble.name : "长按下键打开设置");
     }
+}
+
+static void refresh_ready(lv_event_t *event)
+{
+    (void)event;
+    s_refreshes++;
 }
 
 esp_err_t muse_ui_start(void)
@@ -214,11 +232,38 @@ esp_err_t muse_ui_start(void)
         muse_board->display_unlock();
         return ESP_ERR_NO_MEM;
     }
+    lv_display_add_event_cb(lv_display_get_default(), refresh_ready, LV_EVENT_REFR_READY, NULL);
     s_ready = true;
     muse_board->display_unlock();
+    muse_passport_image_start();
     ESP_LOGI(TAG, "portrait UI ready; %d text lines, ROM avatar frames", lines);
     return ESP_OK;
 }
+
+/* A reply image takes over the reply area until the image module leaves.
+ * Called with the display lock held, from the image task. */
+bool muse_ui_passport_image_enter(void)
+{
+    if (!s_ready || s_dark) return false;
+    s_image_mode = true;
+    lv_obj_add_flag(s_reply, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_page_info, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_reply, "");
+    lv_obj_invalidate(lv_screen_active());
+    return true;
+}
+
+void muse_ui_passport_image_leave(void)
+{
+    if (!s_image_mode) return;
+    s_image_mode = false;
+    s_caption_version = UINT32_MAX;
+    lv_obj_remove_flag(s_reply, LV_OBJ_FLAG_HIDDEN);
+    /* The picture is wider than the text label: repaint everything under it. */
+    lv_obj_invalidate(lv_screen_active());
+}
+
+uint32_t muse_ui_passport_refreshes(void) { return s_refreshes; }
 
 bool muse_ui_dark(void) { return s_dark; }
 void muse_ui_show_face(void) { if (s_ready) muse_menu_close(); }

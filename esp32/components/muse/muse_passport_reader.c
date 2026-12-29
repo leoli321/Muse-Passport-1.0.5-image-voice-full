@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "muse_link.h"
+#include "muse_passport_image.h"
 
 #define BODY_MAX 1536
 #define POLL_US 2000000
@@ -135,6 +136,12 @@ static void reader_task(void *arg)
             if (done && valid && gen == generation && rev == revision) {
                 muse_passport_page_t page = {0};
                 if (parse_snapshot(body, &page)) {
+                    static char seen[96];
+                    if (strncmp(seen, page.text, sizeof(seen) - 1) != 0) {
+                        strlcpy(seen, page.text, sizeof(seen));
+                        ESP_LOGI(TAG, "page %d/%d %s ready=%d: %.80s", page.page, page.pages,
+                                 page.assistant ? "reply" : "user", (int)page.ready, page.text);
+                    }
                     portENTER_CRITICAL(&s_lock);
                     if (gen == s_reader.generation && rev == s_reader.revision) s_reader.page = page;
                     portEXIT_CRITICAL(&s_lock);
@@ -219,6 +226,7 @@ void muse_passport_reader_note(const char *identifier)
 
 void muse_passport_reader_step(int direction)
 {
+    muse_passport_image_hide();   /* flipping pages goes back to the text */
     portENTER_CRITICAL(&s_lock);
     s_reader.following = false;
     s_reader.revision++;

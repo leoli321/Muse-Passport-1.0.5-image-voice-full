@@ -811,6 +811,9 @@ static void voice_task(void *arg)
             bool asleep = muse_state_asleep();
             bool battery = muse_state_on_battery();
             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback;
+#if CONFIG_MUSE_PHONE_BRIDGE
+            rest = rest && !muse_speech_busy();
+#endif
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns
              * without backing off, so retrying before it's read would spin. */
@@ -834,7 +837,15 @@ static void voice_task(void *arg)
                 /* Wait for waking, USB power or a bench request without
                  * polling (the timeout is only a backstop, or a look for
                  * Wi-Fi to send saved notes), so the CPU can stay asleep. */
+#if CONFIG_MUSE_PHONE_BRIDGE
+                if (!uxQueueMessagesWaiting(s_queue)) muse_hatch_idle_tick();
+                /* A reply may have woken the screen; restore codecs next loop.
+                 * Idle tick limits actual BLE polls to LISTEN_POLL_US. */
+                if (!muse_state_asleep()) continue;
+                muse_state_wait_awake(1000);
+#else
                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
+#endif
                 continue;
             }
             if (s_chirp) {
@@ -857,9 +868,20 @@ static void voice_task(void *arg)
                 muse_audio_loopback_test(muse_settings_volume());
                 pre_reset();
             }
-            /* The 20 ms read paces this loop. */
-            idle_capture();
+            /* Don't record the phone reply's own speaker output as pre-roll. */
+#if CONFIG_MUSE_PHONE_BRIDGE
+            if (muse_speech_busy()) {
+                pre_reset();
+                vTaskDelay(pdMS_TO_TICKS(20));
+            } else
+#endif
+            {
+                idle_capture();
+            }
             if (xQueueReceive(s_queue, &ev, 0) != pdTRUE) {
+#if CONFIG_MUSE_PHONE_BRIDGE
+                muse_hatch_idle_tick();
+#endif
                 continue;
             }
             muse_state_poke();

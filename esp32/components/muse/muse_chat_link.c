@@ -52,6 +52,11 @@
 #include "muse_passport_reader.h"
 #include "muse_wifi.h"
 #include "muse_speech.h"
+#include "muse_passport_image.h"
+#include "muse_input.h"
+#include "muse_menu.h"
+#include "muse_state.h"
+#include "muse_ui.h"
 
 static const char *TAG = "muse_chat_link";
 
@@ -68,6 +73,7 @@ static const char *TAG = "muse_chat_link";
 #define SEND_WAIT_MS 200               /* the press queues the pre-roll all at once */
 #endif
 #define POLL_US 500000                  /* between history polls while nothing's new */
+#define LISTEN_POLL_US 3000000          /* between history polls while idle: replies typed on the phone */
 #define SETTLE_US 3000000               /* quiet after a reply before the turn ends */
 #define REPLY_TIMEOUT_US 60000000
 #define READ_CHARS_PER_S 14             /* caption scroll, about speaking pace */
@@ -90,6 +96,7 @@ typedef struct {
     bool found;         /* it had a row */
     bool ready;         /* display_text_ready */
     bool agent_busy;
+    bool image;         /* the phone can serve this row's picture */
     uint64_t seq;
     char event[24];
     char msg[80];
@@ -127,6 +134,9 @@ static struct {
     char error[EV_TEXT];                /* why the turn failed, repeated at the release */
     char text[TEXT_MAX];
     char shown[EV_TEXT];
+    int64_t t_listen;                   /* next idle history poll for phone-typed replies */
+    int64_t idle_deadline;
+    bool idle_pending, idle_priming;
 } s_turn;
 
 /* ---- History pages, read in place ---- */
@@ -305,6 +315,9 @@ static bool parse_row(scan_t *s, row_t *r)
             ok = skip_value(s);
         } else if (!strcmp(key, "display_text_ready")) {
             r->ready = s->p < s->end && *s->p == 't';
+            ok = skip_value(s);
+        } else if (!strcmp(key, "image")) {
+            r->image = s->p < s->end && *s->p == 't';
             ok = skip_value(s);
         } else if (!strcmp(key, "event_name")) {
             ok = read_field(s, r->event, sizeof(r->event));
@@ -506,6 +519,11 @@ static void end_turn(void)
     s_turn.stage = NULL;
     s_turn.chunk = NULL;
     s_turn.phase = T_IDLE;
+    s_turn.idle_pending = false;
+    s_turn.idle_priming = false;
+    s_turn.idle_deadline = 0;
+    /* A completed turn preserves the cursor; other cases seed on the next idle check. */
+    s_turn.t_listen = (s_turn.marked && s_turn.note_id[0]) ? esp_timer_get_time() + LISTEN_POLL_US : 0;
 }
 
 static void fail(const char *why)
@@ -513,6 +531,7 @@ static void fail(const char *why)
     muse_speech_stop();
     ESP_LOGW(TAG, "turn failed: %s", why);
     end_turn();
+    s_turn.t_listen = 0;
     strlcpy(s_turn.error, why, sizeof(s_turn.error));
     emit(MUSE_HATCH_EV_ERROR, why);
 }
@@ -536,10 +555,11 @@ static bool send_stage(bool last)
 
 /* ---- The reply ---- */
 
-/* The chat's newest row (none yet: the mark) or the next one after it. */
-static bool poll_row(void)
+/* The chat's newest row (none yet: the mark) or the next one after it.
+ * `mirror` (idle only, v5): also serve phone-typed conversations (app 1.0.6+). */
+static bool poll_row(bool mirror)
 {
-    char path[96];
+    char path[112];
     if (s_turn.marked) {
         snprintf(path, sizeof(path), "/chat/history?limit=1&after_seq=%" PRIu64, s_turn.after);
     } else {
@@ -547,6 +567,7 @@ static bool poll_row(void)
     }
 #if CONFIG_MUSE_PHONE_BRIDGE
     strlcat(path, "&caption=1", sizeof(path));
+    if (mirror) strlcat(path, "&mirror=1", sizeof(path));
 #endif
     return request(RX_ROW, "GET", path, false, true);
 }
@@ -605,6 +626,7 @@ static bool on_row(const row_t *r)
         return false;   /* still being written; read it again */
     }
     if (r->text[0] && !muse_speech_request(s_turn.note_id,r->msg)) return false;
+    if (r->image) muse_passport_image_show(r->seq);
     if (r->text[0]) {
         size_t len = strlen(s_turn.text);
         snprintf(s_turn.text + len, sizeof(s_turn.text) - len, "%s%s", len ? " " : "", r->text);
@@ -687,7 +709,7 @@ static void pump(void)
         }
         return;
     }
-    if (!s_stream[RX_ROW] && !muse_speech_busy() && now >= s_turn.t_poll && !poll_row()) {
+    if (!s_stream[RX_ROW] && !muse_speech_busy() && now >= s_turn.t_poll && !poll_row(false)) {
         fail(MUSE_UI_TEXT("LOST CONNECTION TO MUSE", "Muse 连接已断开"));
         return;
     }
@@ -721,6 +743,7 @@ void muse_hatch_start(void)
     s_rx[RX_NOTE].cap = sizeof(ack);
     muse_passport_reader_start();
     muse_speech_init();
+    ESP_LOGI(TAG, "chat link v8: phone reply watcher on");
 }
 
 void muse_hatch_status(muse_hatch_status_t *out)
@@ -784,6 +807,7 @@ void muse_hatch_turn_begin(void)
 {
     muse_speech_reset();
     muse_passport_reader_reset();
+    muse_passport_image_hide();
     end_turn();
     xQueueReset(s_events);
     memset(&s_turn, 0, sizeof(s_turn));
@@ -861,7 +885,7 @@ void muse_hatch_turn_end(void)
      * reply, and reading it mid-upload leaves no room for TLS to send. Hatch
      * adds this note's row only after transcribing it, so none is missed.
      */
-    if (!poll_row()) {
+    if (!poll_row(false)) {
         fail(MUSE_UI_TEXT("LOST CONNECTION TO MUSE", "Muse 连接已断开"));
     }
 }
@@ -870,7 +894,115 @@ void muse_hatch_turn_cancel(void)
 {
     muse_speech_stop();
     end_turn();
+    /* A cancelled turn leaves no reply to listen for. */
+    s_turn.t_listen = 0;
+    s_turn.marked = false;
+    s_turn.note_id[0] = '\0';
     xQueueReset(s_events);
+}
+
+/*
+ * Keep a cursor on the phone bridge's authorized history while idle. On
+ * startup/reconnect, silently seed from its marker and drain existing rows.
+ * The Android 1.0.5 bridge still exposes only note-related history.
+ * Voice task only; shares RX_ROW with the foreground turn.
+ */
+void muse_hatch_idle_tick(void)
+{
+#if CONFIG_MUSE_PHONE_BRIDGE
+    if (s_turn.phase != T_IDLE || !s_rx_lock ||
+        muse_state_mode(NULL) == MUSE_MODE_OFF) return;
+    if (muse_speech_busy()) muse_state_poke();
+    if (!muse_link_req_ready()) {
+        if (s_turn.t_listen || s_stream[RX_ROW] || s_turn.idle_pending) {
+            drop(RX_ROW);
+            s_turn.t_listen = 0;
+            s_turn.idle_pending = false;
+            s_turn.marked = false;
+            s_turn.note_id[0] = '\0';
+        }
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+    if (!s_turn.t_listen) {
+        s_turn.marked = false;
+        s_turn.after = 0;
+        s_turn.note_id[0] = '\0';
+        s_turn.idle_priming = true;
+        s_turn.idle_pending = false;
+        s_turn.t_listen = now + 1;
+        ESP_LOGI(TAG, "phone watcher: seeding cache cursor");
+    }
+    if (received(RX_ROW)) {
+        int status = s_rx[RX_ROW].status;
+        s_turn.t_listen = now + LISTEN_POLL_US;
+        if (status != 200 || !s_row.ok) {
+            ESP_LOGW(TAG, "phone watcher: history status=%d parsed=%d", status, (int)s_row.ok);
+        } else if (!s_turn.marked) {
+            /* No after_seq: Android returns its turn marker, not the latest row. */
+            s_turn.marked = true;
+            s_turn.after = s_row.found ? s_row.seq : 0;
+            s_turn.t_listen = now + POLL_US;
+        } else if (s_row.found && s_row.seq > s_turn.after) {
+            bool assistant = !strcmp(s_row.event, "message.assistant");
+            if (assistant && !s_row.ready) {
+                /* Retrying the same sequence is essential for streamed text. */
+                s_turn.t_listen = now + POLL_US;
+            } else if (!s_turn.idle_priming && assistant && s_row.text[0]) {
+                /* RX_ROW is complete and no new request may overwrite s_row yet. */
+                s_turn.idle_pending = true;
+            } else {
+                s_turn.after = s_row.seq;
+                s_turn.t_listen = now + POLL_US;
+            }
+        } else if (s_turn.idle_priming && !s_row.agent_busy) {
+            s_turn.idle_priming = false;
+            ESP_LOGI(TAG, "phone watcher: live");
+        }
+    }
+    if (s_turn.idle_pending) {
+        if (muse_menu_is_open() || muse_speech_busy()) return;
+        if (muse_state_asleep()) {
+            muse_input_wake_for_reply();
+            return; /* voice loop powers the codec back up first */
+        }
+        muse_state_poke();
+        if (muse_ui_dark()) return; /* wait until display task has resumed */
+        /* On Android 1.0.5 the cache rewrites authorized assistant parents +
+         * to the ACK's note ID. Never invent a note or send synthetic audio. */
+        if (s_row.reply_to[0]) {
+            strlcpy(s_turn.note_id, s_row.reply_to, sizeof(s_turn.note_id));
+        }
+        muse_passport_image_hide();
+        muse_passport_reader_reset();
+        muse_state_set_caption("%s", s_row.text);
+        if (s_turn.note_id[0] && s_row.msg[0]) {
+            muse_passport_reader_note(s_turn.note_id);
+            muse_speech_reset();
+            if (!muse_speech_request(s_turn.note_id, s_row.msg)) return;
+            if (!muse_speech_busy() || !muse_link_speech_follow_ready()) {
+                /* No speech following: still jump to the new reader text. */
+                uint32_t g = muse_passport_reader_speech_begin(s_turn.note_id, s_row.msg);
+                muse_passport_reader_speech_position(g, 0);
+            }
+        } else {
+            ESP_LOGI(TAG, "phone watcher: no eligible note for TTS; caption only");
+        }
+        if (s_row.image) muse_passport_image_show(s_row.seq);
+        ESP_LOGI(TAG, "phone reply: seq=%" PRIu64 " chars=%u", s_row.seq, (unsigned)strlen(s_row.text));
+        s_turn.after = s_row.seq;
+        s_turn.idle_pending = false;
+        s_turn.t_listen = esp_timer_get_time() + LISTEN_POLL_US;
+    }
+    if (s_stream[RX_ROW] && now >= s_turn.idle_deadline) {
+        drop(RX_ROW);
+        s_turn.t_listen = now + LISTEN_POLL_US;
+    }
+    if (!s_stream[RX_ROW] && !s_turn.idle_pending && !muse_speech_busy() && now >= s_turn.t_listen) {
+        s_turn.t_listen = now + LISTEN_POLL_US;
+        if (poll_row(true)) s_turn.idle_deadline = now + 15LL * 1000000;
+    }
+#endif
 }
 
 muse_hatch_ev_t muse_hatch_turn_event(char *text, size_t cap)

@@ -83,6 +83,9 @@ void muse_hatch_turn_audio(const int16_t *pcm, size_t frames);
 void muse_hatch_turn_end(void);
 /* Abandons the turn (tap, or barge-in during the reply). */
 void muse_hatch_turn_cancel(void);
+/* Idle: keeps watching the chat for a reply typed on the phone app and asks
+ * for its picture and speech too. Voice task only. */
+void muse_hatch_idle_tick(void);
 
 typedef enum {
     MUSE_HATCH_EV_NONE,

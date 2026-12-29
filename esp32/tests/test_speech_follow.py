@@ -43,6 +43,7 @@ class SpeechFollowTest(unittest.TestCase):
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
+static void muse_passport_image_hide(void){}
 #define portMUX_INITIALIZER_UNLOCKED 0
 #define portENTER_CRITICAL(p) ((void)(p))
 #define portEXIT_CRITICAL(p) ((void)(p))
@@ -94,6 +95,7 @@ static int64_t muse_link_req_open(const char *verb,const char *path,void *header
         speech_fakes = r'''
 
 static int lock;
+static void *s_decoder=&lock;
 static uint32_t reader_generation;
 static muse_speech_buffer_t buffer;
 static atomic_bool busy,stopped,started;

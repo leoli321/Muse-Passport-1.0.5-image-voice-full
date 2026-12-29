@@ -119,6 +119,14 @@ static void set_asleep(bool asleep, const char *why)
     }
 }
 
+void muse_input_wake_for_reply(void)
+{
+    if (muse_state_mode(NULL) == MUSE_MODE_OFF) return;
+    /* Wake display/power handling without asking the Wi-Fi keeper to join. */
+    muse_state_set_asleep(false);
+    if (s_input) xTaskNotifyGive(s_input);
+}
+
 static void toggle_phone_setup(void)
 {
     bool on = !muse_settings_ble_on();

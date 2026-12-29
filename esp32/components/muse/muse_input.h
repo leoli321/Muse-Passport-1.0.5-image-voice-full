@@ -45,6 +45,8 @@ typedef struct {
 
 /* PTT events are posted to `queue` (items are muse_input_event_t). */
 esp_err_t muse_input_start(QueueHandle_t queue);
+/* A newly received, ready phone reply may wake the display. Task context only. */
+void muse_input_wake_for_reply(void);
 
 /* Plays the goodbye animation and powers off (from the input task). */
 void muse_input_request_power_off(void);

@@ -46,6 +46,9 @@ static SemaphoreHandle_t tx_lock, ack_sem, slots_lock;
 static QueueHandle_t messages, audio_messages;
 #define AUDIO_FRAMES 320
 #define AUDIO_BLOCK (9 + AUDIO_FRAMES / 2)
+#define AUDIO_BATCH_MIN 8
+#define AUDIO_BATCH_MAX 16
+#define AUDIO_QUEUE_WAIT_MS 60
 typedef struct {
     uint16_t id, len;
     uint32_t gen;
@@ -279,8 +282,9 @@ static const struct ble_gatt_svc_def services[]={
         {0}}}, {0}};
 const struct ble_gatt_svc_def *phone_bridge_services(void) { return services; }
 /* Separate consumer: radio flow control must never stop I2S capture. Batch
- * four 20 ms blocks; the 48-block queue covers pre-roll and short radio stalls.
- * On overflow the whole turn fails, rather than silently removing samples. */
+ * eight 20 ms blocks in steady state, and up to sixteen while draining a
+ * backlog; the 48-block queue covers pre-roll and short radio stalls.
+ * A transient full queue waits briefly for room instead of failing the turn. */
 static bool active_audio(const audio_message_t *m) {
     bool valid=false;
     xSemaphoreTake(slots_lock,portMAX_DELAY);
@@ -300,10 +304,13 @@ static void audio_worker(void *arg) {
     (void)arg;
     audio_message_t m, pending={0};
     bool have=false;
-    uint8_t packet[1 + AUDIO_BLOCK * 8];
+    uint8_t *batch=NULL;
     for (;;) {
         if (have) { m=pending; have=false; }
-        else if (xQueueReceive(audio_messages,&m,portMAX_DELAY)!=pdTRUE) continue;
+        else if (xQueueReceive(audio_messages,&m,batch?pdMS_TO_TICKS(250):portMAX_DELAY)!=pdTRUE) {
+            free(batch); batch=NULL;
+            continue;
+        }
         if (!active_audio(&m)) { free(m.control); continue; }
         if (m.control) {
             bool ok=notify_message(OPEN,m.id,m.control,strlen(m.control),3000);
@@ -311,14 +318,20 @@ static void audio_worker(void *arg) {
             if (!ok) audio_failed(&m);
             continue;
         }
+        /* Allocated only while audio is moving, so reply speech keeps its heap. */
+        if (!batch) batch=malloc(1 + AUDIO_BLOCK * AUDIO_BATCH_MAX);
+        uint8_t one[1 + AUDIO_BLOCK];
+        uint8_t *packet=batch?batch:one;
+        unsigned max_blocks=batch?AUDIO_BATCH_MAX:1;
         unsigned count=1;
         size_t len=m.len;
         memcpy(packet+1,m.data,m.len);
         bool end=m.end;
-        while (!end && count<8) {
+        while (!end && count<max_blocks) {
             audio_message_t next;
-            /* Wait for up to four blocks, then drain an existing backlog. */
-            if (xQueueReceive(audio_messages,&next,count<4?pdMS_TO_TICKS(25):0)!=pdTRUE) break;
+            /* Wait for a useful batch in steady state, then drain a backlog. */
+            TickType_t wait=count<AUDIO_BATCH_MIN?pdMS_TO_TICKS(25):0;
+            if (xQueueReceive(audio_messages,&next,wait)!=pdTRUE) break;
             if (next.control || next.id!=m.id || next.gen!=m.gen) { pending=next; have=true; break; }
             memcpy(packet+1+len,next.data,next.len); len+=next.len;
             end=next.end; count++;
@@ -380,10 +393,16 @@ int64_t phone_bridge_open(const char *verb,const char *path,const char *const *h
     slot_t *slot=NULL; uint16_t id=0;
     bool audio_request=!strcmp(verb,"POST") && !strcmp(path,"/chat/stream") && !end_body;
     xSemaphoreTake(slots_lock,portMAX_DELAY);
-    // IDs are not reused within one boot, avoiding delayed-response aliasing.
-    if (next_id<=65535) for (int i=0;i<SLOTS;i++) if (!slots[i].id) { slot=&slots[i]; break; }
+    for (int i=0;i<SLOTS;i++) if (!slots[i].id) { slot=&slots[i]; break; }
     if (slot) {
-        id=next_id++;
+        // The idle watcher polls every few seconds, so IDs do wrap within days.
+        // An ID comes back only after 65534 others, too late for a stray response.
+        bool used;
+        do {
+            id=next_id; next_id=next_id>=65535?1:next_id+1;
+            used=false;
+            for (int i=0;i<SLOTS;i++) used|=slots[i].id==id;
+        } while (used);
         *slot=(slot_t){.id=id,.cb=cb,.ctx=ctx,.gen=atomic_load(&generation),
             .audio=audio_request};
     }
@@ -422,26 +441,48 @@ bool phone_bridge_send(int64_t id,const void *data,size_t len,bool end_body,int 
         found=true; if (slots[i].audio) audio=&slots[i];
     }
     if (audio) {
+        uint32_t gen=audio->gen;
         bool ok=!audio->ended && !(len%4);
+        if (!ok) { audio->ended=true; xSemaphoreGive(slots_lock); return false; }
         const int16_t *pcm=data;
         size_t frames=len/2;
-        while (ok && (frames || end_body)) {
+        xSemaphoreGive(slots_lock);
+        while (frames || end_body) {
             size_t n=frames>AUDIO_FRAMES?AUDIO_FRAMES:frames;
-            audio_message_t m={.id=id,.gen=audio->gen,.len=n?9+n/2:0,.end=end_body && n==frames};
+            bool final=end_body && n==frames;
+            audio_message_t m={.id=id,.gen=gen,.len=n?9+n/2:0,.end=final};
             if (n) {
-                put16(m.data,audio->codec.pred); m.data[2]=audio->codec.index;
+                xSemaphoreTake(slots_lock,portMAX_DELAY);
+                slot_t *cur=NULL;
+                for (int i=0;i<SLOTS;i++)
+                    if (slots[i].id==id && slots[i].gen==gen && slots[i].audio) cur=&slots[i];
+                if (!cur || cur->ended) { xSemaphoreGive(slots_lock); return false; }
+                put16(m.data,cur->codec.pred); m.data[2]=cur->codec.index;
                 put16(m.data+3,n);
-                uint32_t seq=audio->audio_seq++;
+                uint32_t seq=cur->audio_seq++;
                 for (int k=0;k<4;k++) m.data[5+k]=seq>>(8*k);
-                muse_adpcm_encode_block(&audio->codec,pcm,n,m.data+9);
+                muse_adpcm_encode_block(&cur->codec,pcm,n,m.data+9);
+                xSemaphoreGive(slots_lock);
                 pcm+=n; frames-=n;
             }
-            ok=xQueueSend(audio_messages,&m,0)==pdTRUE;
+            /* Send without slots_lock so audio_worker can call active_audio(). */
+            if (xQueueSend(audio_messages,&m,pdMS_TO_TICKS(AUDIO_QUEUE_WAIT_MS))!=pdTRUE) {
+                ESP_LOGW(TAG,"audio queue full for %d ms; cancelling turn",AUDIO_QUEUE_WAIT_MS);
+                xSemaphoreTake(slots_lock,portMAX_DELAY);
+                for (int i=0;i<SLOTS;i++)
+                    if (slots[i].id==id && slots[i].gen==gen && slots[i].audio) slots[i].ended=true;
+                xSemaphoreGive(slots_lock);
+                return false;
+            }
+            if (final) {
+                xSemaphoreTake(slots_lock,portMAX_DELAY);
+                for (int i=0;i<SLOTS;i++)
+                    if (slots[i].id==id && slots[i].gen==gen && slots[i].audio) slots[i].ended=true;
+                xSemaphoreGive(slots_lock);
+            }
             if (!frames) break;
         }
-        if (end_body || !ok) audio->ended=true;
-        xSemaphoreGive(slots_lock);
-        return ok;
+        return true;
     }
     xSemaphoreGive(slots_lock);
     if (!found) return false;

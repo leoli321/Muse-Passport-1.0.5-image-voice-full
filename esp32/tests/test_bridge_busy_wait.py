@@ -40,7 +40,7 @@ static bool muse_speech_busy(void){return false;}
 static bool received(int slot){return false;}
 static void on_ack(void){}
 static void on_page(void){}
-static bool poll_row(void){return true;}
+static bool poll_row(bool mirror){(void)mirror;return true;}
 static void fail(const char *why){failed++;s_turn.phase=T_IDLE;}
 static bool scroll(int64_t time){return true;}
 static void end_turn(void){completed++;s_turn.phase=T_IDLE;}
