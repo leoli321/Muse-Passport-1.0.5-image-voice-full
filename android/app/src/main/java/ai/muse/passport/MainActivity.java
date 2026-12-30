@@ -128,7 +128,7 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.39",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.40",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -138,7 +138,7 @@ public final class MainActivity extends Activity {
         disconnect=button("断开连接",false);disconnect.setOnClickListener(v->stopService(new Intent(this,BridgeService.class)));add(connection,disconnect,20);
         LinearLayout xiaoCard=card(box,16);
         add(xiaoCard,text("对话服务",18,INK,true),0);
-        add(xiaoCard,text("切换从下一次录音生效。每次录音只发送给所选服务。",14,MUTED,false),10);
+        add(xiaoCard,text("切换从下一次录音生效。小智找图失败时可将本轮录音转给 Muse，开关见下方。",14,MUTED,false),10);
         add(xiaoCard,text("按住 OK 时使用",13,MUTED,true),14);
         LinearLayout targets=new LinearLayout(this);targets.setOrientation(LinearLayout.HORIZONTAL);
         targetMuse=button("Muse",false);targetMuse.setOnClickListener(v->chooseTarget(false));targets.addView(targetMuse,new LinearLayout.LayoutParams(0,dp(52),1));
@@ -157,9 +157,18 @@ public final class MainActivity extends Activity {
         CheckBox findPictures=new CheckBox(this);
         findPictures.setText("小智没给图片时，用必应搜索图片");
         findPictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("findPictures",true));
-        findPictures.setOnCheckedChangeListener((btn,on)->getSharedPreferences("passport_ai",0)
-                .edit().putBoolean("findPictures",on).apply());
+        findPictures.setOnCheckedChangeListener((btn,on)->{
+            getSharedPreferences("passport_ai",0).edit().putBoolean("findPictures",on).apply();
+            BridgeService.xiaoReload.incrementAndGet();
+        });
         add(xiaoPanel,findPictures,6);
+        CheckBox musePictures=new CheckBox(this);
+        musePictures.setText("图片获取失败时，将这次录音转给 Muse");
+        musePictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("musePictures",true));
+        musePictures.setOnCheckedChangeListener((btn,on)->getSharedPreferences("passport_ai",0)
+                .edit().putBoolean("musePictures",on).apply());
+        add(xiaoPanel,musePictures,6);
+        add(xiaoPanel,text("只转发明确的图片请求，需 Muse 在线。下一轮仍由小智回答。手机选图和测试图不会转发。",13,MUTED,false),5);
         add(xiaoPanel,text("默认开启。说“找一张熊猫图片”，手机会把图片关键词发给必应。也可选本地照片或测试图，连接后按住板子 OK 一秒再松开。该次录音和照片不上传。请等朗读结束再看图。",13,MUTED,false),6);
         Button test=button("准备测试图",false);
         test.setOnClickListener(v->queuePicture(ReplyImage.testCard()));

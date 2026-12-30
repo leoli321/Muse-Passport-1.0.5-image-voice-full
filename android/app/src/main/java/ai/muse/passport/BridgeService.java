@@ -407,6 +407,10 @@ public final class BridgeService extends Service {
 
     public byte[] takeXiaoPicture() { return nextPicture.getAndSet(null); }
 
+    public boolean xiaoMusePictures() {
+        return getSharedPreferences("passport_ai",0).getBoolean("musePictures",true);
+    }
+
     public boolean xiaoPictureSearch() {
         return getSharedPreferences("passport_ai",0).getBoolean("findPictures",true);
     }

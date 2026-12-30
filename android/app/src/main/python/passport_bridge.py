@@ -301,6 +301,9 @@ class Subscription:
         else:
             data, end = frame.value.data, frame.value.end_body
         self.session.cache.feed(data)
+        relay = getattr(self.session, "picture_cache", None)
+        if relay is not None:
+            relay.feed(data)
         if end:
             raise MuseConnectionError("Muse 回复订阅已结束")
 
@@ -394,6 +397,63 @@ class PhoneSession(LinkSession):
                             await self._ws.send(packet)
                 except Exception:
                     pass    # the session is already gone
+
+    async def relay_picture(self, pcm):
+        """Isolate the second ACK and picture from the board's XiaoZhi turn."""
+        import base64
+        from audio_codec import WAV, TAIL
+        if not pcm or getattr(self, "picture_cache", None) is not None:
+            return None
+        response = FileResponse()
+        cache = self.picture_cache = ReplyCache()
+        stream = None
+        try:
+            async with self._send_lock:
+                request = self._transport.start_stream_request("POST", "/chat/stream",
+                    headers=[Header("Content-Type", "application/json"), Header("x-app-id", "hatch-web")])
+                stream = request.stream_id
+                self._requests[stream] = response
+                for packet in request.frames:
+                    await self._ws.send(packet)
+            payload = HEAD + base64.b64encode(WAV + pcm) + TAIL
+            for start in range(0, len(payload), 8192):
+                async with self._send_lock:
+                    for packet in self._transport.encrypt_body_chunk(stream, payload[start:start+8192],
+                            end_body=start+8192 >= len(payload)):
+                        await self._ws.send(packet)
+            code, body = await asyncio.shield(response.done)
+            if code != 200:
+                return None
+            ack = json.loads(body)
+            result = ack.get("result", ack)
+            note = result.get("message_id")
+            if not note:
+                return None
+            cache.note(note, result.get("reply_to_message_id", ""))
+            while self.bridge.session is self:
+                related = cache._related(note)
+                for key, row in list(cache.rows.items()):
+                    if row["event_name"] == "message.user" and key not in cache.note_ids:
+                        return None
+                    if row["event_name"] != "message.assistant" or key not in related:
+                        continue
+                    url = cache.image_url(row["seq"])
+                    if url:
+                        jpeg = await self._picture(url)
+                        return bytes(jpeg) if jpeg else None
+                await asyncio.sleep(.15)
+        finally:
+            self.picture_cache = None
+            if stream is not None:
+                self._requests.pop(stream, None)
+                if not response.done.done():
+                    response.done.cancel()
+                    try:
+                        async with self._send_lock:
+                            for packet in self._transport.encrypt_reset(stream):
+                                await self._ws.send(packet)
+                    except Exception:
+                        pass
 
     async def _picture(self, url):
         callbacks = self.bridge.callbacks
@@ -526,10 +586,18 @@ class Bridge:
         self.stopping = False
         self.connection_stage = "Muse 账号信息获取"
         self.xiao = xz_companion.XiaoClient(callbacks, network, self.connection_epoch)
+        self.xiao.muse_picture = self._muse_picture
         self.xiao_task = None
         self.xiao_mode = False
         self.thread = threading.Thread(target=self._run, daemon=True, name="MuseBridge")
         self.thread.start()
+
+    async def _muse_picture(self, turn, pcm):
+        session = self.session
+        if (not self.xiao_mode or self.xiao.current_turn is not turn
+                or not getattr(self, "_muse_ready", False) or not session):
+            return None
+        return await session.relay_picture(pcm)
 
     def status(self, text):
         self.callbacks.setStatus(text)

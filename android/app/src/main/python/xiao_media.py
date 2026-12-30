@@ -48,18 +48,21 @@ def parse(text, media):
 
 
 def picture_query(transcript):
-    """Only explicit requests with a subject, never arbitrary conversation."""
+    """None = unrelated; empty = ask for subject; otherwise a search term."""
     text = (transcript or "").strip(" ，。！!？?、")
-    text = re.sub(r"^(?:小智|你好小智|小智小智)[，,、 ]*", "", text)
-    if len(text) > 72 or re.search(r"不要|不用|别发|为什么|怎么|不能|无法|https?[:：]|[，。；！？]", text):
+    text = re.sub(r"^(?:小智小智|你好小智|小智)[，,、 ]*", "", text)
+    if len(text) > 72 or re.search(r"地图$|截图$|不要|不用|别|不想|不需要|为什么|怎么|不能|无法|没法|https?[:：]|[，,。；！？]|任务|转账|密码|验证码|\d{6}", text):
         return None
-    m = re.fullmatch(r"(?:小智)?(?:请|麻烦)?(?:帮我|给我|我想|我想要|我想看|我要|能不能|能否|可以)?"
-                     r"(?:搜索|搜一下|搜|找一下|查找|找|发给我|发来|发|看一下|看看|看|展示|显示|来|生成|画|给我)"
-                     r"(?:给我|一下)?(?:一|1)?(?:张|幅|个)?(.{1,32}?)(?:的)?(?:图片|照片|相片|图像|图)(?:吧|吗|好吗)?", text)
+    text = re.sub(r"(?:给我看看|给我看|给我|好吗|好不好|可以吗|行吗|吗|吧|呢|一下)+$", "", text)
+    text = re.sub(r"^(?:请|麻烦)?(?:能不能|能否|可以|能)?(?:帮我|给我|为我|我想要|我想|我要)?", "", text)
+    m = re.fullmatch(r"(?:搜索|搜一下|搜|找一下|查找|找|发给我|发来|发|看一下|看看|看|展示|显示|来|生成|画|给我|制作|提供)"
+                     r"(?:给我|一下)?(.*?)(?:图片|照片|相片|图像|图)", text)
+    if not m:
+        m = re.fullmatch(r"((?:一|1)(?:张|幅).+?)(?:图片|照片|相片|图像|图)", text)
     if not m:
         return None
-    subject = m[1].strip(" 的")
-    if not subject or subject in ("一", "个", "张", "一张", "一幅", "一个") or re.search(r"\d{6}",subject):
+    subject = re.sub(r"^(?:(?:一|1)(?:张|幅|个|只|条|匹|头|朵|辆|座|棵)|张|幅|个)", "", m[1]).strip(" 的")
+    if subject in ("一张", "一幅") or len(subject) > 32 or re.search(r"然后|并且|顺便|发到|发送到|给他|给她|帮我",subject):
         return None
     return subject
 
@@ -69,7 +72,7 @@ def thumbnails(page):
     # Only public Bing thumbnails, never arbitrary full-resolution URLs in HTML.
     body = html.unescape(page).replace("\\/", "/")
     seen = set()
-    for match in re.finditer(r"https://(?:tse[1-4]\.mm\.bing\.net|th\.bing\.com)/th\?id=OIP\.[A-Za-z0-9_-]+", body):
+    for match in re.finditer(r"https://(?:tse?[1-4]\.mm\.bing\.net|th\.bing\.com)/th\?id=OIP\.[A-Za-z0-9_-]+", body):
         url = match[0]
         if url not in seen:
             seen.add(url)

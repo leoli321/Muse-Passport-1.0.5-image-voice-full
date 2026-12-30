@@ -61,7 +61,7 @@ final class ReplyImage {
         paint.setColor(Color.WHITE);
         paint.setTextSize(22);
         paint.setTextAlign(Paint.Align.CENTER);
-        canvas.drawText("Passport   1.0.39",120,127,paint);
+        canvas.drawText("Passport   1.0.40",120,127,paint);
         ByteArrayOutputStream buffer=new ByteArrayOutputStream();
         bmp.compress(Bitmap.CompressFormat.JPEG,QUALITY,buffer);
         bmp.recycle();

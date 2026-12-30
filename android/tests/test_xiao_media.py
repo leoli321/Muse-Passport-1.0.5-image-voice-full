@@ -101,7 +101,7 @@ class Delivery(unittest.TestCase):
         fetched = []
         def search(method, url, headers, body):
             fetched.append(url)
-            return json.dumps({"status":200, "body": "https://tse1.mm.bing.net/th?id=OIP.abc_123&amp;pid=Api"})
+            return json.dumps({"status":200, "body": "https://ts1.mm.bing.net/th?id=OIP.abc_123&amp;pid=Api"})
         self.net.http = search
         self.bridge.feed(DATA, 7, bytes([1])+struct.pack("<hBHI",0,0,320,0)+bytes(160))
         self.device.wait(RESPONSE, 7)
@@ -129,5 +129,5 @@ class Keyword(unittest.TestCase):
             self.assertEqual(xiao_media.picture_query(phrase), "熊猫", phrase)
 
     def test_ignore_unrelated(self):
-        for phrase in ("怎么没法发图片", "不用发给我图片", "今天的天气", "发一张图片", "请不要发图片"):
+        for phrase in ("怎么没法发图片", "不用发给我图片", "今天的天气", "请不要发图片"):
             self.assertIsNone(xiao_media.picture_query(phrase), phrase)
