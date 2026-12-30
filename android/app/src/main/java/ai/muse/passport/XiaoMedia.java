@@ -34,6 +34,9 @@ final class XiaoMedia {
     }
 
     static byte[] download(String url, boolean image, long millis, ReplyAudio.Check check) throws Exception {
+        return download(url,image,millis,check,false);
+    }
+    static byte[] download(String url, boolean image, long millis, ReplyAudio.Check check,boolean video) throws Exception {
         int limit = (image ? 6 : 16) * 1024 * 1024;
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(millis, image ? 10000 : 18000));
         HttpUrl target = HttpUrl.parse(url);
@@ -55,7 +58,7 @@ final class XiaoMedia {
                 if (!response.isSuccessful() || body == null || body.contentLength() > limit)
                     throw new IOException("Media unavailable or too large");
                 MediaType type = body.contentType();
-                if (type != null && !type.type().equals(image ? "image" : "audio")
+                if (type != null && !type.type().equals(image ? "image" : video ? "video" : "audio")
                         && !type.subtype().equals("octet-stream") && !( !image && type.subtype().equals("ogg")))
                     throw new IOException("Unexpected media type");
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();

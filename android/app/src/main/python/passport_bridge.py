@@ -215,6 +215,8 @@ class ForwardResponse:
                 ack = json.loads(self.ack_body)
                 result = ack.get("result", ack)
                 self.bridge.session.cache.note(result.get("message_id", ""), result.get("reply_to_message_id", ""))
+                if hasattr(self.bridge.session, "show_inbox"):
+                    self.bridge.session.show_inbox()
         if self.received > MAX_RESPONSE:
             raise ValueError("Muse response limit")
         for offset in range(0, max(1, len(data)), 1800):
@@ -301,6 +303,8 @@ class Subscription:
         else:
             data, end = frame.value.data, frame.value.end_body
         self.session.cache.feed(data)
+        if hasattr(self.session, "show_inbox"):
+            self.session.show_inbox()
         relay = getattr(self.session, "picture_cache", None)
         if relay is not None:
             relay.feed(data)
@@ -455,6 +459,44 @@ class PhoneSession(LinkSession):
                     except Exception:
                         pass
 
+    def show_inbox(self):
+        cache = self.cache
+        callbacks = self.bridge.callbacks
+        if not cache.note_id or not hasattr(callbacks, "inbox") or getattr(self.bridge, "xiao_mode", False):
+            return
+        try:
+            related = cache._related(cache.note_id)
+            user = cache.rows.get(cache.note_id, {}).get("display_text", "")
+            rows = [r for k,r in cache.rows.items() if k in related and r["event_name"] == "message.assistant" and r["display_text_ready"]]
+            row = max(rows, key=lambda r:r["seq"], default={})
+            text = row.get("display_text","")
+            audio = row.get("audio")
+            video = re.search(r"https://[^\s<>\]()]+" + r"\.(?:mp4|webm|m4v)(?:\?[^\s<>\]()]*)?", text, re.I)
+            url = video[0] if video else audio if isinstance(audio,str) else ""
+            key = (cache.note_id, user, text, url, row.get("seq"), bool(audio))
+            if getattr(self, "_inbox_key", None) != key:
+                self._inbox_key = key
+                callbacks.inbox("Muse", "" if user=="[Voice note]" else user, text, url,
+                                audio if isinstance(audio,bytes) else None, bool(video), self.bridge.connection_epoch)
+            if not row:
+                return
+            picture = cache.image_url(row["seq"])
+            if not picture:
+                return
+            tag = ("row", row["seq"], picture if isinstance(picture,str) else len(picture))
+            if self.image is None or self.image[0] != tag:
+                async def preview():
+                    try:
+                        data = await self._picture(picture)
+                        if data and self.image and self.image[0] == tag and cache.note_id == key[0]:
+                            callbacks.previewPicture(bytes(data), self.bridge.connection_epoch)
+                        return data
+                    except Exception:
+                        return None
+                self.image = tag, asyncio.create_task(preview())
+        except Exception as exc:
+            print("Phone preview unavailable:", type(exc).__name__)
+
     async def _picture(self, url):
         callbacks = self.bridge.callbacks
         if isinstance(url, str) and vm_path(url):
@@ -490,6 +532,11 @@ class PhoneSession(LinkSession):
             await self.bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
             return
         jpeg = bytes(jpeg)
+        if query.get("off", "0") == "0" and hasattr(self.bridge.callbacks, "previewPicture"):
+            try:
+                self.bridge.callbacks.previewPicture(jpeg, self.bridge.connection_epoch)
+            except Exception:
+                pass
         if "n" in query:
             start = int(query.get("off", 0))
             jpeg = jpeg[start:start + min(1800, int(query["n"]))]

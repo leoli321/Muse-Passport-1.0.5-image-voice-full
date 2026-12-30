@@ -31,7 +31,7 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.40"
+DEFAULT_CLIENT_VERSION = "1.0.41"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
@@ -201,7 +201,7 @@ class XiaoClient:
         self.log("xiao identity prepared")
 
     def online(self):
-        return bool(self.channel is not None and self.hello_event and self.hello_event.is_set()
+        return bool(self.channel is not None and getattr(self.channel, "isLive", lambda: True)() and self.hello_event and self.hello_event.is_set()
                     and self.closed_event and not self.closed_event.is_set())
 
     def busy(self):
@@ -460,6 +460,8 @@ class XiaoClient:
         try:
             while True:
                 raw = await asyncio.to_thread(channel.receive, 500)
+                if self.channel is not channel:
+                    return
                 if raw is None:
                     continue
                 try:
@@ -641,25 +643,71 @@ class XiaoClient:
             media = self.current_turn.setdefault("media", {}) if self.current_turn else {}
             transcript, sentences, llm_text = "", [], ""
             tts_started = False
-            deadline = time.monotonic() + 45
+            start = last_progress = time.monotonic()
+            deadline = start + 45
             try:
                 while True:
-                    remaining = deadline - time.monotonic()
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    active = self.current_turn or {}
+                    voice = getattr(channel, "receivingVoice", lambda: False)()
+                    if voice:
+                        last_progress = now
+                    has_answer = bool(sentences or llm_text or media or active.get("local_jpeg"))
+                    if has_answer and (now-last_progress >= 6 or now-start >= 150):
+                        self._drop_current()
+                        break
                     if remaining <= 0:
-                        raise XiaoError("小智没有回应，请再试一次")
+                        if has_answer and now-start < 150:
+                            deadline = now + 10
+                            continue
+                        self._drop_current()
+                        if transcript and xiao_media.picture_query(transcript):
+                            return transcript, "正在检查图片。"
+                        raise XiaoError("已识别语音，小智回复超时，正在重连" if transcript else "小智未返回语音识别结果，正在重连")
                     try:
-                        event = await asyncio.wait_for(queue.get(), min(remaining, 2.0))
+                        active = self.current_turn or {}
+                        if active.get("prefetch") and active.get("local_jpeg"):
+                            self._drop_current()
+                            return transcript, "图片已准备好。"
+                        interval = 0.12 if active.get("prefetch") and not active["prefetch"].done() else 2.0
+                        event = await asyncio.wait_for(queue.get(), min(remaining, interval))
                     except asyncio.TimeoutError:
                         if self.closed_event is not None and self.closed_event.is_set():
+                            if has_answer:
+                                break
                             raise XiaoError("小智连接已断开，请再试一次")
                         continue
                     kind = event.get("type")
+                    if kind in ("stt", "tts", "image", "audio", "llm"):
+                        last_progress = time.monotonic()
                     if kind in ("image", "audio", "tts", "llm"):
                         xiao_media.collect(event, media)
-                    if kind == "__closed__":
+                    if kind in ("__closed__", "goodbye"):
+                        if sentences or llm_text or media or active.get("local_jpeg"):
+                            break
+                        if transcript and xiao_media.picture_query(transcript):
+                            return transcript, "正在检查图片。"
                         raise XiaoError("小智连接已断开，请再试一次")
                     if kind == "stt":
                         transcript = str(event.get("text") or transcript)
+                        turn = self.current_turn
+                        if hasattr(self.callbacks, "sentText"):
+                            self.callbacks.sentText(transcript, self.connection_epoch)
+                        if turn and event.get("final") is not False:
+                            quick = self._clock_reply(transcript)
+                            if quick:
+                                self._drop_current()
+                                return transcript, quick
+                            track = self._track(transcript)
+                            if track:
+                                media.clear()
+                                media["audio"] = track
+                                self._drop_current()
+                                return transcript, "本地音乐播放失败，请检查文件或重新选择。"
+                            query = xiao_media.picture_query(transcript)
+                            if query and self.picture_enabled() and "picture_search" not in turn:
+                                turn["prefetch"] = asyncio.create_task(self._find_once(turn, query))
                     elif kind == "llm":
                         text = str(event.get("text") or "")
                         # Official server uses this event for an emoji/emotion;
@@ -678,12 +726,14 @@ class XiaoClient:
                                              and text.rstrip().endswith("...")):
                                 sentences.append(text)
                         elif state == "stop":
-                            if tts_started or sentences or llm_text or media or (self.current_turn and self.current_turn.get("local_jpeg")):
+                            if sentences or llm_text or media or active.get("local_jpeg"):
+                                break
+                            if transcript and xiao_media.picture_query(transcript):
+                                return transcript, "正在检查图片。"
+                            if tts_started:
                                 break
                     elif kind == "error":
                         raise XiaoError(str(event.get("message") or "小智服务返回错误"))
-                    elif kind == "goodbye":
-                        raise XiaoError("小智已结束本次对话")
             except asyncio.CancelledError:
                 await self._send_event({"session_id": session_id, "type": "abort"})
                 raise
@@ -698,7 +748,7 @@ class XiaoClient:
             if not reply and self.current_turn and self.current_turn.get("local_jpeg"):
                 reply = "图片已准备好。"
             if not reply:
-                raise XiaoError("小智没有回复内容，请再试一次")
+                raise XiaoError("小智未返回可朗读文字，请重新提问")
             self.status("小智已回复")
             return transcript.strip(), reply
 
@@ -732,7 +782,18 @@ class XiaoClient:
             local = self.callbacks.takeXiaoPicture()
             if local is not None:
                 turn["local_jpeg"] = bytes(local)
+        if not turn.get("local_jpeg") and hasattr(self.callbacks, "takeXiaoClip"):
+            clip = self.callbacks.takeXiaoClip()
+            if clip is not None and 1 <= len(clip) <= 12:
+                turn["clip"] = [bytes(frame) for frame in clip]
+                turn["local_jpeg"] = turn["clip"][0]
+        if not turn.get("local_jpeg") and hasattr(self.callbacks, "takeXiaoTrack"):
+            track = self.callbacks.takeXiaoTrack()
+            if track and re.fullmatch(r"[a-f0-9-]{36}", str(track)):
+                turn["picked_track"] = str(track)
         self.current_turn = turn
+        if hasattr(self.callbacks, "sentText"):
+            self.callbacks.sentText("", self.connection_epoch)
         self.finish_task = None
         self.status("小智正在听…")
         return note_id
@@ -771,6 +832,32 @@ class XiaoClient:
     def picture_enabled(self):
         return bool(getattr(self.callbacks, "xiaoPictureSearch", lambda: False)())
 
+    @staticmethod
+    def _clock_reply(transcript):
+        text = re.sub(r"^(?:小智[，, ]*)?(?:请问)?", "", transcript.strip(" ，。！？!?"))
+        if text in ("几点了", "现在几点", "现在几点了", "现在是几点", "现在是几点了"):
+            return time.strftime("现在是%H点%M分。")
+        if text in ("今天几号", "今天几月几号", "今天是几月几号", "今天星期几"):
+            now = time.localtime()
+            return time.strftime("今天是%m月%d日，星期", now) + "一二三四五六日"[now.tm_wday] + "。"
+        return None
+
+    def _track(self, transcript):
+        text = transcript.strip(" ，。！？!?")
+        match = re.fullmatch(r"(?:小智[，, ]*)?(?:请)?(?:帮我|给我)?(?:播放|放一首|来一首)(.{1,64})", text)
+        if not match or re.search(r"不要|停止|取消|然后|[，。？,]|图片|视频|怎么|为什么", text):
+            return None
+        query = re.sub(r"^(?:一首|一下|本地音乐|歌曲)+", "", match[1]).strip()
+        if query in ("音乐", "歌", "本地歌曲"):
+            query = ""
+        try:
+            token = str(self.callbacks.xiaoLocalTrack(query) or "")
+            if re.fullmatch(r"[a-f0-9-]{36}", token):
+                return "local-track:" + token
+        except Exception:
+            pass
+        return None
+
     async def _find_once(self, turn, query):
         async def find():
             self.status("手机正在查找图片…")
@@ -793,21 +880,41 @@ class XiaoClient:
         response = json.loads(await asyncio.to_thread(self.network.http, "GET", url, headers, ""))
         if response.get("status") != 200:
             return None
-        for link in xiao_media.thumbnails(response.get("body") or ""):
+        async def fetch(link):
             try:
                 jpeg = await asyncio.to_thread(self.callbacks.xiaoImage, link)
                 if jpeg:
                     return bytes(jpeg)
             except Exception:
-                continue
+                return None
+        tasks = [asyncio.create_task(fetch(url)) for url in xiao_media.thumbnails(response.get("body") or "")]
+        try:
+            for completed in asyncio.as_completed(tasks):
+                jpeg = await completed
+                if jpeg:
+                    return jpeg
+        finally:
+            for task in tasks:
+                task.cancel()
         return None
+
+    def _publish_track(self, turn, transcript, token):
+        title = str(getattr(self.callbacks, "trackTitle", lambda _: "")(token) or "")
+        turn["media"] = {"audio": "local-track:" + token}
+        self._publish(turn, transcript, "本地音乐 · " + (title[:80] or "已选择"))
+        note = turn["note_id"]
+        self.reply_texts[note] = self.reply_texts[note+"-r"] = "本地音乐播放失败，请检查文件或重新选择。"
 
     async def _finish(self, turn):
         if self.current_turn is not turn:
             return
         if turn.get("local_jpeg"):
             turn["payload"] = b""
-            self._publish(turn, "", "手机图片")
+            self._publish(turn, "", "手机视频预览" if turn.get("clip") else "手机图片")
+            return
+        if turn.get("picked_track"):
+            turn["payload"] = b""
+            self._publish_track(turn, "", turn["picked_track"])
             return
         try:
             await self._finish_cloud(turn)
@@ -841,8 +948,15 @@ class XiaoClient:
         if self.current_turn is not turn:
             return
         media = turn.setdefault("media", {})
+        if str(media.get("audio", "")).startswith("local-track:"):
+            self._publish_track(turn, transcript, media["audio"][12:])
+            return
         reply = xiao_media.parse(reply, media)
         query = xiao_media.picture_query(transcript)
+        if turn.get("prefetch") and not turn["prefetch"].done():
+            await turn["prefetch"]
+            if self.current_turn is not turn:
+                return
         if turn.get("picture_search") and not turn.get("local_jpeg"):
             await self._find_once(turn, query)
             if self.current_turn is not turn:
@@ -851,6 +965,16 @@ class XiaoClient:
             reply = "图片已准备好。"
         if query == "" and not media and not turn.get("local_jpeg"):
             reply = "想看什么图片？请说，例如，找一张熊猫图片。"
+        if media.get("image") and not query and not turn.get("local_jpeg") and hasattr(self.callbacks, "xiaoImage"):
+            turn["jpeg"] = asyncio.create_task(asyncio.to_thread(self.callbacks.xiaoImage, media["image"]))
+            async def preview():
+                try:
+                    data = await turn["jpeg"]
+                    if data and self.current_turn is turn and hasattr(self.callbacks, "previewPicture"):
+                        self.callbacks.previewPicture(bytes(data), self.connection_epoch)
+                except Exception:
+                    pass
+            turn["preview"] = asyncio.create_task(preview())
         if query and not media.get("audio"):
             if media.get("image") and not turn.get("local_jpeg") and hasattr(self.callbacks, "xiaoImage"):
                 try:
@@ -904,6 +1028,14 @@ class XiaoClient:
                 "reply_to_message_id": "",
             })
         reply_id = turn["note_id"] + "-r"
+        if hasattr(self.callbacks, "inbox"):
+            try:
+                url = media.get("audio", "")
+                video = re.search(r"https://[^\s<>\]()]+" + r"\.(?:mp4|webm|m4v)(?:\?[^\s<>\]()]*)?", reply, re.I)
+                self.callbacks.inbox("小智", transcript, reply, video[0] if video else url,
+                                     None, bool(video), self.connection_epoch)
+            except Exception:
+                pass
         self._append_row(history, {
             "event_name": "message.assistant",
             "message_id": reply_id,
@@ -915,8 +1047,15 @@ class XiaoClient:
             row = history["rows"][-1]
             # Image IDs must differ across turns, even when both histories start at 1.
             row["seq"] = (1 << 48) + turn["identifier"] * 4 + row["seq"]
+            if turn.get("clip"):
+                row["seq"] = (0x15a << 40) | (len(turn["clip"]) << 32) | (row["seq"] & 0xffffffff)
             row["image"] = True
             turn["image_seq"] = row["seq"]
+        if turn.get("local_jpeg") and hasattr(self.callbacks, "previewPicture"):
+            try:
+                self.callbacks.previewPicture(turn["local_jpeg"], self.connection_epoch)
+            except Exception:
+                pass
         self.reply_texts[reply_id] = reply
         self.reply_texts[turn["note_id"]] = reply
         if hasattr(self.callbacks, "xiaoReplyText"):
@@ -937,6 +1076,8 @@ class XiaoClient:
         })
         self.reply_texts[reply_id] = text
         self.reply_texts[turn["note_id"]] = text
+        if hasattr(self.callbacks, "xiaoReplyText"):
+            self.callbacks.xiaoReplyText(text, self.connection_epoch)
 
     def active_note(self):
         return self.current_turn["note_id"] if self.current_turn else ""

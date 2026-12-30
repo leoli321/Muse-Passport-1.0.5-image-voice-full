@@ -24,6 +24,125 @@ public final class MainActivity extends Activity {
     private TextView state,deviceName,stateHint,settingsState;
     private TextView xiaoStateText,xiaoSourcesText,xiaoReplyText;
     private LinearLayout xiaoPanel;
+    private ImageView photo;
+    private LinearLayout photoBox;
+    private byte[] shown;
+    private int clipVersion;
+    private TextView sentBubble,sourceLabel;
+    private Button incomingPlay;
+    private void playReceived(){
+        BridgeService.Incoming item=BridgeService.incoming;
+        if(item==null)return;
+        stopPhone("正在读取"+item.source+"文件");
+        int gen=playbackGeneration;
+        new Thread(()->{
+            java.io.File file=null;
+            try{
+                byte[] bytes=item.load();
+                if(bytes==null||bytes.length==0||bytes.length>16*1024*1024)throw new java.io.IOException();
+                file=java.io.File.createTempFile("inbox-",item.video?".mp4":".audio",getCacheDir());
+                try(java.io.FileOutputStream out=new java.io.FileOutputStream(file)){out.write(bytes);}
+                java.io.File local=file;
+                runOnUiThread(()->{
+                    if(gen!=playbackGeneration||isDestroyed()||item!=BridgeService.incoming){local.delete();return;}
+                    if(item.video){videoDialog(android.net.Uri.fromFile(local));return;}
+                    android.media.MediaPlayer p=new android.media.MediaPlayer();
+                    player=p;
+                    p.setOnCompletionListener(mp->{if(player==mp)stopPhone("播放完成");});
+                    p.setOnErrorListener((mp,what,extra)->{if(player==mp)stopPhone("无法解码此音频");return true;});
+                    p.setOnPreparedListener(mp->{if(player==mp){mp.start();phoneStatus.setText("手机播放中 · "+item.source);}});
+                    try(java.io.FileInputStream in=new java.io.FileInputStream(local)){
+                        p.setDataSource(in.getFD());p.prepareAsync();
+                    }catch(Exception e){stopPhone("无法打开音频");}
+                    finally{local.delete();}
+                });
+            }catch(Exception failure){
+                if(file!=null)file.delete();
+                tick.post(()->{if(gen==playbackGeneration)stopPhone("无法读取文件，请检查连接或 16 MB 限制");});
+            }
+        },"IncomingPreview").start();
+    }
+    private TextView trackLabel,phoneStatus,boardStatus;
+    private Button preview,sendTrack;
+    private String chosen="";
+    private android.media.MediaPlayer player;
+    private android.speech.tts.TextToSpeech reader;
+    private int playbackGeneration;
+
+    private void refreshMedia(boolean xiao){
+        byte[] bytes=BridgeService.lastPicture;
+        if(bytes!=shown){
+            shown=bytes;
+            android.graphics.Bitmap bitmap=bytes==null?null:android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.length);
+            photo.setImageBitmap(bitmap);
+            photoBox.setVisibility(bitmap==null?View.GONE:View.VISIBLE);
+        }
+        String id=BridgeService.nextTrack.get();
+        String msg=id==null?SpeechEngine.status:"已排队 · "+LocalTracks.title(this,id)+"，按住板子 OK 一秒再松开";
+        boardStatus.setText("板子 · "+(msg.isEmpty()?"等待播放":msg));
+        sendTrack.setEnabled(xiao && !chosen.isEmpty());
+        preview.setEnabled(!chosen.isEmpty());
+    }
+    private void chooseTrack(){
+        org.json.JSONArray rows=LocalTracks.tracks(this);
+        if(rows.length()==0){trackLabel.setText("请先选择本地音乐");return;}
+        String[] titles=new String[rows.length()];
+        for(int i=0;i<titles.length;i++)titles[i]=rows.optJSONObject(i).optString("name");
+        new AlertDialog.Builder(this).setTitle("选择要播放的曲目").setItems(titles,(dialog,i)->{
+            stopPhone("已选曲目");
+            chosen=rows.optJSONObject(i).optString("id");
+            trackLabel.setText(titles[i]);
+            preview.setEnabled(true);
+            sendTrack.setEnabled(true);
+        }).show();
+    }
+    private void stopPhone(String message){
+        playbackGeneration++;
+        if(player!=null){player.release();player=null;}
+        if(reader!=null){reader.stop();reader.shutdown();reader=null;}
+        phoneStatus.setText("手机 · "+message);
+    }
+    private void playPhone(){
+        stopPhone("准备播放");
+        org.json.JSONArray rows=LocalTracks.tracks(this);
+        for(int i=0;i<rows.length();i++){
+            org.json.JSONObject row=rows.optJSONObject(i);
+            if(!chosen.equals(row.optString("id")))continue;
+            String name=row.optString("name");
+            android.media.MediaPlayer p=new android.media.MediaPlayer();
+            player=p;
+            p.setOnCompletionListener(mp->{if(player==mp)stopPhone("播放完成");});
+            p.setOnErrorListener((mp,what,extra)->{if(player==mp)stopPhone("播放失败，请检查音频格式");return true;});
+            p.setOnPreparedListener(mp->{if(player==mp){mp.start();phoneStatus.setText("手机播放中 · "+name);}});
+            try{p.setDataSource(this,android.net.Uri.parse(row.optString("uri")));p.prepareAsync();}
+            catch(Exception e){stopPhone("请重新选择文件");}
+            return;
+        }
+        stopPhone("请先选曲");
+    }
+    private void readReply(){
+        String reply=BridgeService.xiaoReply;
+        stopPhone("准备朗读");
+        if(reply.isEmpty()){stopPhone("还没有回复");return;}
+        int gen=playbackGeneration;
+        reader=new android.speech.tts.TextToSpeech(getApplicationContext(),status->tick.post(()->{
+            if(gen!=playbackGeneration||reader==null)return;
+            if(status!=0||reader.setLanguage(Locale.SIMPLIFIED_CHINESE)<0||reader.getVoice()==null||reader.getVoice().isNetworkConnectionRequired()){stopPhone("请安装中文语音包");return;}
+            reader.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener(){
+                public void onStart(String id){}
+                public void onDone(String id){if(!"last".equals(id))return;tick.post(()->{if(gen==playbackGeneration)stopPhone("朗读完成");});}
+                public void onError(String id){tick.post(()->{if(gen==playbackGeneration)stopPhone("朗读失败");});}
+            });
+            phoneStatus.setText("手机 · 正在朗读");
+            int max=android.speech.tts.TextToSpeech.getMaxSpeechInputLength();
+            for(int i=0;i<reply.length();i+=max){
+                int end=Math.min(i+max,reply.length());
+                if(reader.speak(reply.substring(i,end),1,null,end==reply.length()?"last":"part")<0){
+                    stopPhone("朗读失败");return;
+                }
+            }
+        }));
+    }
     private Button reloadXiao;
     private Button targetMuse,targetXiao;
     private CheckBox xiaoNews;
@@ -47,10 +166,19 @@ public final class MainActivity extends Activity {
         settingsState.setText(BridgeService.sdkSettingsStatus);
         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
         boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
-        xiaoStateText.setText(BridgeService.nextPicture.get()!=null && xiao
+        xiaoStateText.setText((BridgeService.nextPicture.get()!=null || BridgeService.nextClip.get()!=null) && xiao
                 ? "图片已准备，按住板子 OK 一秒再松开" : BridgeService.xiaoState);
         xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
         reloadXiao.setEnabled(BridgeService.passportLinked);
+        refreshMedia(xiao);
+        BridgeService.Incoming item=BridgeService.incoming;
+        sourceLabel.setText(item!=null?item.source+" · 最近对话":xiao?"小智 · 最近对话":"Muse · 最近对话");
+        boolean playable=item!=null && (item.data!=null||!item.url.isEmpty());
+        incomingPlay.setVisibility(playable?View.VISIBLE:View.GONE);
+        if(playable)incomingPlay.setText(item.video?"播放收到的视频":"播放收到的音频");
+        String sent=BridgeService.sentText;
+        sentBubble.setVisibility(sent.isEmpty()?View.GONE:View.VISIBLE);
+        if(!sent.isEmpty() && !("我  ·  "+sent).contentEquals(sentBubble.getText()))sentBubble.setText("我  ·  "+sent);
         String last=BridgeService.xiaoReply;
         xiaoReplyText.setVisibility(last.isEmpty()?View.GONE:View.VISIBLE);
         if (!last.contentEquals(xiaoReplyText.getText())) xiaoReplyText.setText(last);
@@ -136,6 +264,21 @@ public final class MainActivity extends Activity {
         stateHint=text("",14,MUTED,false);add(connection,stateHint,8);
         connect=button("连接 Passport",true);connect.setOnClickListener(v->prepare(true));add(connection,connect,20);
         disconnect=button("断开连接",false);disconnect.setOnClickListener(v->stopService(new Intent(this,BridgeService.class)));add(connection,disconnect,20);
+        photoBox=card(box,16);
+        add(photoBox,text("最近图片",18,INK,true),0);
+        photo=new ImageView(this);photo.setAdjustViewBounds(true);
+        photo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        photo.setContentDescription("最近收到或选定的图片，点击放大");
+        photo.setOnClickListener(v->{
+            ImageView large=new ImageView(this);
+            large.setImageDrawable(photo.getDrawable());
+            large.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            new AlertDialog.Builder(this).setView(large).setPositiveButton("关闭",null).show();
+        });
+        add(photoBox,photo,10);
+        Button hide=button("清除手机预览",false);
+        hide.setOnClickListener(v->{BridgeService.lastPicture=null;photo.setImageDrawable(null);shown=null;photoBox.setVisibility(View.GONE);});
+        add(photoBox,hide,6);photoBox.setVisibility(View.GONE);
         LinearLayout xiaoCard=card(box,16);
         add(xiaoCard,text("对话服务",18,INK,true),0);
         add(xiaoCard,text("切换从下一次录音生效。小智找图失败时可将本轮录音转给 Muse，开关见下方。",14,MUTED,false),10);
@@ -148,11 +291,38 @@ public final class MainActivity extends Activity {
         xiaoStateText=text("小智状态：等待连接",14,INK,true);add(xiaoCard,xiaoStateText,14);
         xiaoPanel=new LinearLayout(this);
         xiaoPanel.setOrientation(LinearLayout.VERTICAL);add(xiaoCard,xiaoPanel,10);
+        LinearLayout inbox=card(box,16);
+        box.removeView(inbox);box.addView(inbox,box.indexOfChild(xiaoCard));
+        sourceLabel=text("最近对话",18,INK,true);add(inbox,sourceLabel,0);
+        incomingPlay=button("播放收到的音频",true);
+        incomingPlay.setOnClickListener(v->playReceived());
+        sentBubble=text("",16,INK,false);sentBubble.setTextIsSelectable(true);
+        sentBubble.setGravity(Gravity.END);sentBubble.setBackground(background(0xffe3f5ee,14));
+        sentBubble.setPadding(dp(14),dp(12),dp(14),dp(12));add(inbox,sentBubble,6);
         xiaoReplyText=text("",16,INK,false);
         xiaoReplyText.setTextIsSelectable(true);
         xiaoReplyText.setPadding(dp(14),dp(12),dp(14),dp(12));
         xiaoReplyText.setBackground(background(0xfff6f3fc,14));
-        add(xiaoPanel,xiaoReplyText,6);
+        add(inbox,xiaoReplyText,6);add(inbox,incomingPlay,6);
+        Button read=button("在手机朗读回复",false);read.setOnClickListener(v->readReply());add(inbox,read,6);
+        phoneStatus=text("手机 · 等待播放",14,MUTED,false);add(inbox,phoneStatus,10);
+        boardStatus=text("板子 · 等待播放",14,MUTED,false);add(inbox,boardStatus,4);
+        add(xiaoPanel,text("本地音乐",16,INK,true),14);
+        trackLabel=text("尚未选曲",16,PURPLE,true);add(xiaoPanel,trackLabel,6);
+        Button list=button("查看曲目并选歌",false);list.setOnClickListener(v->chooseTrack());add(xiaoPanel,list,6);
+        preview=button("手机试听",true);preview.setOnClickListener(v->playPhone());add(xiaoPanel,preview,6);
+        Button stop=button("停止手机播放",false);stop.setOnClickListener(v->stopPhone("已停止"));add(inbox,stop,6);
+        sendTrack=button("准备在板子播放",false);
+        sendTrack.setOnClickListener(v->{clipVersion++;
+            if(chosen.isEmpty())return;
+            stopPhone("已停止");
+            BridgeService.nextPicture.set(null);
+            BridgeService.nextClip.set(null);
+            BridgeService.nextTrack.set(chosen);
+            boardStatus.setText("已准备，按住板子 OK 一秒再松开");
+        });add(xiaoPanel,sendTrack,6);
+        Button cancelSong=button("取消待播曲目",false);
+        cancelSong.setOnClickListener(v->BridgeService.nextTrack.set(null));add(xiaoPanel,cancelSong,6);
         add(xiaoPanel,text("图片传输",16,INK,true),14);
         CheckBox findPictures=new CheckBox(this);
         findPictures.setText("小智没给图片时，用必应搜索图片");
@@ -162,6 +332,19 @@ public final class MainActivity extends Activity {
             BridgeService.xiaoReload.incrementAndGet();
         });
         add(xiaoPanel,findPictures,6);
+        Button music=button("选择本地音乐（可多选）",false);
+        music.setOnClickListener(v->{
+            try {startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),41);}
+            catch(Exception e){Toast.makeText(this,"无法打开文件选择器",Toast.LENGTH_LONG).show();}
+        });
+        add(xiaoPanel,music,10);
+        add(xiaoPanel,text("选择后说“播放音乐”或“播放＋文件名”。最多选 20 首，每首不超过 16 MB。重新选择会替换列表。",14,MUTED,false),6);
+        Button forget=button("清除本地音乐列表",false);
+        forget.setOnClickListener(v->{stopPhone("已停止");chosen="";trackLabel.setText("尚未选曲");BridgeService.nextTrack.set(null);LocalTracks.save(this,null);Toast.makeText(this,"已清除列表，原文件保留",Toast.LENGTH_SHORT).show();});
+        add(xiaoPanel,forget,6);
         CheckBox musePictures=new CheckBox(this);
         musePictures.setText("图片获取失败时，将这次录音转给 Muse");
         musePictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("musePictures",true));
@@ -181,10 +364,19 @@ public final class MainActivity extends Activity {
         });
         add(xiaoPanel,pick,6);
         Button cancelPicture=button("取消待发图片",false);
-        cancelPicture.setOnClickListener(v->{
+        cancelPicture.setOnClickListener(v->{clipVersion++;
+            BridgeService.nextClip.set(null);
             BridgeService.nextPicture.set(null);
             Toast.makeText(this,"已取消",Toast.LENGTH_SHORT).show();
         });
+        Button clip=button("选择视频 · 手机播放",false);
+        clip.setOnClickListener(v->{
+            try{startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE),42);}
+            catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
+        });
+        add(xiaoPanel,clip,6);
+        add(xiaoPanel,text("截取前 6 秒，最多 12 帧，无声。旧固件显示首帧，新固件逐帧显示。按住板子 OK 一秒后松开。",13,MUTED,false),6);
+        cancelPicture.setText("取消待发图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
         add(xiaoPanel,text("小智回复带有公开 HTTPS 图片或音频直链时，手机会下载并转给板子。只有文字时仍会朗读。\n在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
@@ -350,11 +542,78 @@ public final class MainActivity extends Activity {
         continueAction(); // Notification refusal does not block the foreground service.
     }
     private void queuePicture(byte[] jpeg) {
+        clipVersion++;
+        if(jpeg!=null){BridgeService.nextClip.set(null);BridgeService.nextTrack.set(null);BridgeService.lastPicture=jpeg;}
         BridgeService.nextPicture.set(jpeg);
         Toast.makeText(this,jpeg==null?"图片读取失败，请选择 8 MB 以内的图片":"已准备好，请在小智模式按住 OK 一秒再松开",Toast.LENGTH_LONG).show();
     }
+    private boolean clipReading;
+    private void videoDialog(android.net.Uri uri){
+        clipReading=false;
+        stopPhone("视频预览");
+        VideoView video=new VideoView(this);
+        FrameLayout frame=new FrameLayout(this);
+        frame.setBackgroundColor(Color.BLACK);
+        frame.setMinimumHeight(dp(220));
+        frame.addView(video,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
+        MediaController controls=new MediaController(this);
+        video.setMediaController(controls);
+        controls.setAnchorView(video);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机预览 · 原视频")
+                .setView(frame).setNegativeButton("关闭",null)
+                .setPositiveButton("压缩发到板子",(d,w)->prepareClip(uri)).create();
+        dialog.setOnDismissListener(d->{controls.hide();video.stopPlayback();
+            if("file".equals(uri.getScheme())&&!clipReading)new java.io.File(uri.getPath()).delete();
+        });
+        dialog.show();
+        video.setOnPreparedListener(mp->{if(dialog.isShowing())video.start();});
+        video.setOnErrorListener((mp,what,extra)->{
+            if(dialog.isShowing()){
+                Toast.makeText(this,"无法播放，请选择手机支持的视频格式",Toast.LENGTH_LONG).show();
+                dialog.dismiss();
+            }
+            return true;
+        });
+        video.setVideoURI(uri);
+    }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==42 && result==RESULT_OK && data!=null && data.getData()!=null){
+            android.net.Uri uri=data.getData();
+            if(!"content".equals(uri.getScheme()))return;
+            videoDialog(uri);
+            return;
+        }
+        handleSelection(request,result,data);
+    }
+    private void prepareClip(android.net.Uri uri){
+            Toast.makeText(this,"正在压缩视频，请稍候",Toast.LENGTH_SHORT).show();
+            clipReading=true;
+            int batch=++clipVersion;
+            new Thread(()->{
+                byte[][] clip=ClipFrames.read(this,uri);
+                if("file".equals(uri.getScheme()))new java.io.File(uri.getPath()).delete();
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing()||batch!=clipVersion)return;
+                    if(clip!=null){
+                        BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
+                        BridgeService.nextClip.set(clip);BridgeService.lastPicture=clip[0];
+                    }
+                    Toast.makeText(this,clip==null?"视频读取失败":"已准备 "+clip.length+" 帧，请按住板子 OK 一秒",Toast.LENGTH_LONG).show();
+                });
+            },"ClipFrames").start();
+    }
+    private void handleSelection(int request,int result,Intent data){
+        if(request==41 && result==RESULT_OK && data!=null){
+            new Thread(()->{
+                int count=LocalTracks.save(this,data);
+                runOnUiThread(()->{if(count>0&&!isFinishing()&&!isDestroyed()){
+                    stopPhone("已更新曲目");BridgeService.nextTrack.set(null);chosen="";trackLabel.setText("尚未选曲");chooseTrack();
+                }});
+                runOnUiThread(()->Toast.makeText(this,count>0?"已选择 "+count+" 首音乐":"没有可用音频，原列表保留",Toast.LENGTH_LONG).show());
+            },"MusicPicker").start();
+            return;
+        }
         if(request==2 && result==RESULT_OK)continueAction();
         if(request==38 && result==RESULT_OK && data!=null && data.getData()!=null) {
             android.net.Uri uri=data.getData();
@@ -369,5 +628,6 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onSaveInstanceState(Bundle out){out.putBoolean("connect_after_selection",connectAfterSelection);super.onSaveInstanceState(out);}
     @Override public void onResume(){super.onResume();SpeechEngine.get(this).checkSystemVoice();tick.post(refresh);}
+    @Override public void onDestroy(){stopPhone("已停止");super.onDestroy();}
     @Override public void onPause(){tick.removeCallbacks(refresh);if(picker!=null)picker.dismiss();stopScan();super.onPause();}
 }

@@ -81,13 +81,22 @@ class Bridge(MuseBridge):
             size = int(query.get("n", ["1800"])[0])
             if off < 0 or not 0 < size <= 1800:
                 raise ValueError()
-            jpeg = turn.get("local_jpeg")
+            frame = int(query.get("f", ["0"])[0])
+            frames = turn.get("clip")
+            if frame < 0 or (frame and (not frames or frame >= len(frames))):
+                raise ValueError()
+            jpeg = frames[frame] if frames else turn.get("local_jpeg")
             if not jpeg:
                 if "jpeg" not in turn:
                     url = turn["media"]["image"]
                     turn["jpeg"] = asyncio.create_task(asyncio.to_thread(self.callbacks.xiaoImage, url))
                 jpeg = await asyncio.shield(turn["jpeg"])
             if jpeg and self.xiao.current_turn is turn and off <= len(jpeg):
+                if frames and off == 0 and hasattr(self.callbacks, "previewPicture"):
+                    try:
+                        self.callbacks.previewPicture(bytes(jpeg), self.connection_epoch)
+                    except Exception:
+                        pass
                 await self._respond(identifier, bytes(jpeg)[off:off + size])
                 if off + size >= len(jpeg):
                     self.xiao.status("已发送图片数据，请在朗读结束后查看板子")

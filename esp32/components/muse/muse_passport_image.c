@@ -52,6 +52,7 @@ static const char *TAG = "passport_image";
 
 typedef struct {
     uint64_t seq;
+    unsigned frame;
     uint32_t gen;               /* hide generation this picture belongs to */
     uint32_t offset;            /* JPEG bytes received so far */
     uint16_t have, used;        /* bytes in chunk, and how many were decoded */
@@ -105,6 +106,10 @@ static bool next_chunk(draw_t *d)
 {
     char path[80];
     snprintf(path, sizeof(path), "/passport/image?id=%" PRIu64 "&off=%" PRIu32 "&n=%d", d->seq, d->offset, IMG_CHUNK);
+    if (d->frame) {
+        size_t used = strlen(path);
+        snprintf(path + used, sizeof(path) - used, "&f=%u", d->frame);
+    }
     portENTER_CRITICAL(&s_lock);
     uint32_t nonce = ++s_img.nonce;
     s_img.out = d->chunk;
@@ -212,7 +217,7 @@ static void leave_ui(void)
     }
 }
 
-static bool show(uint64_t seq, uint32_t gen)
+static bool show(uint64_t seq, uint32_t gen, unsigned frame)
 {
     draw_t *d = calloc(1, sizeof(*d));
     if (!d) {
@@ -221,6 +226,7 @@ static bool show(uint64_t seq, uint32_t gen)
         return false;
     }
     d->seq = seq;
+    d->frame = frame;
     d->gen = gen;
     JDEC jd;
     JRESULT rc = jd_prepare(&jd, jpeg_in, d->pool, sizeof(d->pool), d);
@@ -234,7 +240,7 @@ static bool show(uint64_t seq, uint32_t gen)
         d->h = jd.height;
         d->x0 = AREA_X + (AREA_W - d->w) / 2;
         d->y0 = AREA_Y + (AREA_H - d->h) / 2;
-        if (!enter_ui(d)) {
+        if (!frame && !enter_ui(d)) {
             ESP_LOGW(TAG, "reply area unavailable");
         } else {
             rc = jd_decomp(&jd, jpeg_out, 0);
@@ -280,8 +286,22 @@ static void image_task(void *arg)
         }
         for (int i = 0; seq && !showing && i < IMG_TRIES && wait_for_turn(gen); i++) {
             if (i) vTaskDelay(pdMS_TO_TICKS(1000));
-            showing = show(seq, gen);
+            showing = show(seq, gen, 0);
             shown_gen = gen;
+        }
+        /* Android short clips: an exact 53-bit-safe row id marks up to 12
+         * fixed-size JPEGs. Older companions only serve the first image. */
+        unsigned frames = (seq >> 40) == 0x15a ? (unsigned)((seq >> 32) & 255) : 0;
+        for (unsigned f = 1; showing && frames <= 12 && f < frames; ++f) {
+            /* Keep input responsive and never run a decoder alongside speech. */
+            for (int tick = 0; tick < 10 && current_gen() == gen; ++tick)
+                vTaskDelay(pdMS_TO_TICKS(50));
+            portENTER_CRITICAL(&s_lock);
+            bool changed = s_img.pending != 0 || s_img.gen != gen;
+            portEXIT_CRITICAL(&s_lock);
+            if (changed || muse_speech_busy() || muse_menu_is_open() || muse_ui_dark()) break;
+            muse_state_poke();
+            if (!show(seq, gen, f)) break;
         }
     }
 }

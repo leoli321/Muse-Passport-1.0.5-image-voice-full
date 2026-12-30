@@ -33,7 +33,9 @@ final class SpeechEngine {
         final long id;final Sender sender;long frame,limit,origin;int state;boolean follow;volatile boolean cancelled;
         Run(long id,long limit,Sender sender){this.id=id;this.limit=Math.min(8,limit);this.sender=sender;}
         synchronized void check() throws InterruptedException {if(cancelled || state==3 || state==5)throw new InterruptedException();}
-        synchronized void feedback(long limit,int state){this.limit=limit;this.state=state;notifyAll();}
+        synchronized void feedback(long limit,int state){
+            if(state==1 && this.state==1 && limit<this.limit)return;
+            this.limit=limit;this.state=state;notifyAll();}
     }
     private static final class Capture {
         final String id=UUID.randomUUID().toString();final CompletableFuture<short[]> result=new CompletableFuture<>();
@@ -99,6 +101,8 @@ final class SpeechEngine {
     void request(long id,String text,long limit,Sender sender) {request(id,text,limit,sender,false);}
     void request(long id,String text,long limit,Sender sender,boolean follow) {request(id,text,limit,sender,follow,null);}
     void request(long id,String text,long limit,Sender sender,boolean follow,ReplyAudio.Source audio) {
+        Run active=current;
+        if(active!=null && active.id==id && !active.cancelled)return;
         stop();Run run=new Run(id,limit,sender);run.follow=follow;current=run;
         worker.execute(()->{
             if(audio!=null && playAudio(run,audio))return;
@@ -160,7 +164,7 @@ final class SpeechEngine {
             else {
                 ReplyAudio.record("播放失败："+ReplyAudio.reason(e)+(run.frame==0?"":sent(run)));
                 if(run.frame==0)return false;
-                status="Muse 语音播放中断";
+                status="音频中断："+ReplyAudio.result;
                 if(current==run)run.sender.send(SpeechWire.packet(run.id,run.frame,4,new byte[0]));
             }
         }finally{if(encoder!=null)encoder.close();}

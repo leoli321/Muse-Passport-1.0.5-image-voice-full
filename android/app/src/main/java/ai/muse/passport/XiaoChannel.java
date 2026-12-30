@@ -35,6 +35,9 @@ public final class XiaoChannel implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile WebSocket socket;
     private volatile String failure;
+    private volatile long lastVoice;
+    public boolean isLive(){return !closed.get() && socket!=null;}
+    public boolean receivingVoice(){return lastVoice!=0 && System.nanoTime()-lastVoice<2_000_000_000L;}
 
     public XiaoChannel(String url, String headersJson) throws Exception {
         if (url == null || !url.startsWith("wss://")) throw new IOException("PASSPORT_XZ_TLS");
@@ -58,7 +61,7 @@ public final class XiaoChannel implements AutoCloseable {
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(10, TimeUnit.SECONDS)
                 .build();
         socket = client.newWebSocket(builder.build(), new WebSocketListener() {
             @Override public void onOpen(WebSocket webSocket, Response response) {
@@ -69,6 +72,7 @@ public final class XiaoChannel implements AutoCloseable {
                 if (!events.offer(text)) close();
             }
             @Override public void onMessage(WebSocket webSocket, ByteString bytes) {
+                lastVoice=System.nanoTime();
                 // TTS audio from XiaoZhi is not played directly; the reply text
                 // is spoken by Passport's own speech pipeline instead.
             }
@@ -124,7 +128,10 @@ public final class XiaoChannel implements AutoCloseable {
                     if (i + 1 == samples) break;
                     WebSocket live = socket;
                     if (live == null || closed.get()) return false;
-                    try { Thread.sleep(XiaoPacing.delayMs(live.queueSize())); }
+                    int delay=XiaoPacing.delayMs(live.queueSize());
+                    // Tiny initial burst; retain the existing queue backpressure.
+                    if(delay==6 && i<OPUS_FRAME_SAMPLES*4)continue;
+                    try { Thread.sleep(delay); }
                     catch (InterruptedException error) {
                         Thread.currentThread().interrupt();
                         return false;

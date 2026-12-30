@@ -173,6 +173,10 @@ final class ReplyImage {
         c.drawBitmap(src, new Rect(0, 0, sw, sh), new Rect(0, 0, w, h), p);
         ByteArrayOutputStream jpg = new ByteArrayOutputStream(16384);
         boolean ok = out.compress(Bitmap.CompressFormat.JPEG, QUALITY, jpg);
+        for(int q=65;ok && jpg.size()>12288 && q>=39;q-=13){
+            jpg.reset();
+            ok=out.compress(Bitmap.CompressFormat.JPEG,q,jpg);
+        }
         src.recycle();
         out.recycle();
         if (!ok) return null;

@@ -383,6 +383,37 @@ public final class BridgeService extends Service {
     public void xiaoStateFor(String text, long connection) {
         handler.post(() -> { if (connection==epoch && !stopping) xiaoStatus(text); });
     }
+    static final class Incoming {
+        final String source,url;
+        final byte[] data;
+        final boolean video;
+        final ReplyAudio.Channel fetch;
+        Incoming(String source,String url,byte[] data,boolean video,ReplyAudio.Channel fetch){
+            this.source=source;this.url=url;this.data=data;this.video=video;this.fetch=fetch;
+        }
+        byte[] load() throws Exception{
+            return data!=null?data:fetch.fetch(url,16000,()->{if(incoming!=this)throw new java.util.concurrent.CancellationException("stale");});
+        }
+    }
+    static volatile Incoming incoming;
+    public void inbox(String from,String sent,String reply,String url,byte[] data,boolean video,long connection){
+        handler.post(()->{
+            if(connection!=epoch||stopping)return;
+            sentText=sent;xiaoReply=reply;
+            ReplyAudio.Channel fetch;
+            if("小智".equals(from)&&url.startsWith("local-track:"))
+                fetch=(link,t,check)->LocalTracks.read(this,link.substring(12),check);
+            else if("Muse".equals(from)&&ReplyAudio.onMuseServer(url))fetch=this::fetchFromMuse;
+            else fetch=(link,t,check)->XiaoMedia.download(link,false,t,check,video);
+            incoming=new Incoming(from,url,data,video,fetch);
+        });
+    }
+    static volatile String sentText="";
+    public void sentText(String text,long connection){
+        handler.post(()->{
+            if(connection==epoch&&!stopping){sentText=text==null?"":text;xiaoReply="";incoming=null;}
+        });
+    }
     public void xiaoReplyText(String text, long connection) {
         handler.post(() -> {
             if (connection==epoch && !stopping) xiaoReply=text==null?"":text;
@@ -405,6 +436,16 @@ public final class BridgeService extends Service {
     static final java.util.concurrent.atomic.AtomicReference<byte[]> nextPicture =
             new java.util.concurrent.atomic.AtomicReference<>();
 
+    static final java.util.concurrent.atomic.AtomicReference<String> nextTrack =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    static volatile byte[] lastPicture;
+    public void previewPicture(byte[] jpeg,long connection){
+        handler.post(()->{if(connection==epoch && !stopping)lastPicture=jpeg;});
+    }
+    public String takeXiaoTrack(){return nextTrack.getAndSet(null);}
+    public String trackTitle(String id){return LocalTracks.title(this,id);}
+    static final java.util.concurrent.atomic.AtomicReference<byte[][]> nextClip=new java.util.concurrent.atomic.AtomicReference<>();
+    public byte[][] takeXiaoClip(){return nextClip.getAndSet(null);}
     public byte[] takeXiaoPicture() { return nextPicture.getAndSet(null); }
 
     public boolean xiaoMusePictures() {
@@ -419,10 +460,14 @@ public final class BridgeService extends Service {
         return ReplyImage.convert(XiaoMedia.download(url,true,10000,()->{}));
     }
 
+    public String xiaoLocalTrack(String query){return LocalTracks.find(this,query);}
+
     public void replyXiaoAudio(long session,String text,long limit,long connection,boolean follow,String url) {
         if(!speechSupported || connection!=epoch)return;
         ReplyAudio.Source source=new ReplyAudio.Source(null,null,
-                (ignored,timeout,check)->XiaoMedia.download(url,false,timeout,check));
+                (ignored,timeout,check)->url.startsWith("local-track:")
+                    ?LocalTracks.read(this,url.substring(12),check)
+                    :XiaoMedia.download(url,false,timeout,check));
         speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),
                 follow && speechFollowSupported,source);
     }
@@ -434,7 +479,7 @@ public final class BridgeService extends Service {
     }
     private void clearConnection() {
         speechSupported=false; speechFollowSupported=false; speech.stop();
-        passportLinked=false; xiaoReply="";
+        passportLinked=false; xiaoReply="";sentText="";lastPicture=null;incoming=null;
         xiaoState="蓝牙已断开，等待重连"; xiaoSources="";
         epoch++; stopScan(); subscribed=false; rx=null; protocol.reset();
         sdkSettingsSupported=false;
