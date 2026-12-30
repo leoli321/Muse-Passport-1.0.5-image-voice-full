@@ -103,7 +103,7 @@ final class SpeechEngine {
         worker.execute(()->{
             if(audio!=null && playAudio(run,audio))return;
             speak(run,text,new SpeechSettings(context));
-            if(audio!=null)status="Muse 语音"+ReplyAudio.result;   // say why, not that the fallback text was read
+            if(audio!=null)status="音频"+ReplyAudio.result;   // say why, not that the fallback text was read
         });
     }
     void feedback(byte[] bytes) {
@@ -150,13 +150,13 @@ final class SpeechEngine {
     private boolean playAudio(Run run,ReplyAudio.Source audio) {
         Encoder encoder=null;
         try {
-            run.check();encoder=new Encoder(run);status="正在播放 Muse 语音";ReplyAudio.result="正在下载或播放";
+            run.check();encoder=new Encoder(run);status="正在播放音频";ReplyAudio.result="正在下载或播放";
             ReplyAudio.play(audio,context.getCacheDir(),encoder::feed,run::check,c->{call=c;if(c!=null && run.cancelled)c.cancel();});
             encoder.finish();send(run,1,new byte[0]);finished(run);
-            status=run.state==2?"Muse 语音播放完成":run.state==5?"Muse 语音播放失败":"播放已停止";
+            status=run.state==2?"Muse 语音播放完成":run.state==5?"音频播放失败":"播放已停止";
             ReplyAudio.record(run.state==2?status:stopped(run));
         }catch(Exception e){
-            if(run.cancelled || run.state==3 || run.state==5){status=run.state==5?"Muse 语音播放失败":"播放已停止";ReplyAudio.record(stopped(run));}
+            if(run.cancelled || run.state==3 || run.state==5){status=run.state==5?"音频播放失败":"播放已停止";ReplyAudio.record(stopped(run));}
             else {
                 ReplyAudio.record("播放失败："+ReplyAudio.reason(e)+(run.frame==0?"":sent(run)));
                 if(run.frame==0)return false;

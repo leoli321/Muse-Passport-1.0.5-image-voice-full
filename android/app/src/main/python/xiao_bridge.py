@@ -1,8 +1,10 @@
 """XiaoZhi routing for the 1.0.33 Passport bridge. The Muse client is unchanged."""
 import asyncio
 import json
+import struct
+from urllib.parse import parse_qs, urlsplit
 
-from passport_bridge import Bridge as MuseBridge, ERROR, READY, OPEN, DATA, CANCEL
+from passport_bridge import Bridge as MuseBridge, ERROR, READY, OPEN, DATA, CANCEL, RESPONSE
 
 
 class Bridge(MuseBridge):
@@ -73,11 +75,41 @@ class Bridge(MuseBridge):
         else:
             await super()._reader()
 
+    async def _serve_picture(self, turn, identifier, query):
+        try:
+            off = int(query.get("off", ["0"])[0])
+            size = int(query.get("n", ["1800"])[0])
+            if off < 0 or not 0 < size <= 1800:
+                raise ValueError()
+            if "jpeg" not in turn:
+                url = turn["media"]["image"]
+                turn["jpeg"] = asyncio.create_task(asyncio.to_thread(self.callbacks.xiaoImage, url))
+            jpeg = await asyncio.shield(turn["jpeg"])
+            if jpeg and self.xiao.current_turn is turn and off < len(jpeg):
+                await self._respond(identifier, bytes(jpeg[off:off + size]))
+                return
+        except Exception:
+            pass
+        if self.xiao.current_turn is turn:
+            self.xiao.status("小智图片加载失败，请检查链接是否可直接下载")
+        await self.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
+
     async def _command(self, kind, identifier, data):
         if kind == OPEN:
             request = json.loads(data)
             path = request.get("path", "")
             local = path.partition("?")[0]
+            if local == "/passport/image" and self.xiao_mode:
+                query = parse_qs(urlsplit(path).query)
+                turn = self.xiao.current_turn
+                if turn and turn.get("image_seq") and query.get("id") == [str(turn["image_seq"])]:
+                    task = asyncio.create_task(self._serve_picture(turn, identifier, query))
+                    pending = turn.setdefault("image_tasks", set())
+                    pending.add(task)
+                    task.add_done_callback(pending.discard)
+                else:
+                    await self.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
+                return
             if local == "/chat/stream" and self._selected():
                 if request.get("verb") != "POST" or request.get("audio") != "ima-adpcm-16000-v1":
                     raise ValueError("Unsupported XiaoZhi stream")

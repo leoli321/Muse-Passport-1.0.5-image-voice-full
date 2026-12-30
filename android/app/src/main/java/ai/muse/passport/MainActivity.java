@@ -127,7 +127,7 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.36",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.37",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -153,7 +153,7 @@ public final class MainActivity extends Activity {
         xiaoReplyText.setBackground(background(0xfff6f3fc,14));
         add(xiaoPanel,xiaoReplyText,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
-        add(xiaoPanel,text("在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
+        add(xiaoPanel,text("小智回复带有公开 HTTPS 图片或音频直链时，手机会下载并转给板子。只有文字时仍会朗读。\n在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
         Button console=button("打开小智控制台",false);
         console.setOnClickListener(v->openXiaoConsole());add(xiaoPanel,console,12);
         reloadXiao=button("重新连接小智",true);

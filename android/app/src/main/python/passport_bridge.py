@@ -787,8 +787,13 @@ class Bridge:
                     text = self.xiao.speech_text(note, request.get("message", ""))
                     if text and hasattr(self.callbacks, "replyXiao"):
                         try:
-                            self.callbacks.replyXiao(int(request["session"]), text, int(request["limit"]),
-                                                     self.connection_epoch, request.get("speech_follow") == "source-v1")
+                            args = (int(request["session"]), text, int(request["limit"]),
+                                    self.connection_epoch, request.get("speech_follow") == "source-v1")
+                            audio = self.xiao.speech_audio(note, request.get("message", ""))
+                            if audio and hasattr(self.callbacks, "replyXiaoAudio"):
+                                self.callbacks.replyXiaoAudio(*args, audio)
+                            else:
+                                self.callbacks.replyXiao(*args)
                         except Exception:
                             pass
                     continue

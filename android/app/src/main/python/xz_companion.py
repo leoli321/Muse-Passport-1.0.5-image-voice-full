@@ -11,6 +11,7 @@ Only a short-lived, local device id and client id are used.  No Muse tokens are
 read or sent here.
 """
 import asyncio
+import xiao_media
 import hashlib
 import html as html_lib
 import json
@@ -30,7 +31,7 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.36"
+DEFAULT_CLIENT_VERSION = "1.0.37"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
@@ -619,6 +620,7 @@ class XiaoClient:
                 self._drop_current()
                 raise XiaoError("小智连接已断开，请再试一次")
             self.status("小智正在思考…")
+            media = self.current_turn.setdefault("media", {}) if self.current_turn else {}
             transcript, sentences, llm_text = "", [], ""
             tts_started = False
             deadline = time.monotonic() + 45
@@ -634,6 +636,8 @@ class XiaoClient:
                             raise XiaoError("小智连接已断开，请再试一次")
                         continue
                     kind = event.get("type")
+                    if kind in ("image", "audio", "tts", "llm"):
+                        xiao_media.collect(event, media)
                     if kind == "__closed__":
                         raise XiaoError("小智连接已断开，请再试一次")
                     if kind == "stt":
@@ -656,7 +660,7 @@ class XiaoClient:
                                              and text.rstrip().endswith("...")):
                                 sentences.append(text)
                         elif state == "stop":
-                            if tts_started or sentences:
+                            if tts_started or sentences or llm_text or media:
                                 break
                     elif kind == "error":
                         raise XiaoError(str(event.get("message") or "小智服务返回错误"))
@@ -671,7 +675,8 @@ class XiaoClient:
             finally:
                 if self.turn_queue is queue:
                     self.turn_queue = None
-            reply = "".join(sentences).strip() or llm_text.strip()
+            xiao_media.parse(llm_text, media)
+            reply = xiao_media.parse("".join(sentences).strip() or llm_text.strip(), media)
             if not reply:
                 raise XiaoError("小智没有回复内容，请再试一次")
             self.status("小智已回复")
@@ -765,6 +770,8 @@ class XiaoClient:
             return
         if self.current_turn is not turn:
             return
+        media = turn.setdefault("media", {})
+        reply = xiao_media.parse(reply, media)
         history = turn["history"]
         if transcript:
             self._append_row(history, {
@@ -782,6 +789,12 @@ class XiaoClient:
             "display_text_ready": True,
             "reply_to_message_id": turn["note_id"],
         })
+        if media.get("image"):
+            row = history["rows"][-1]
+            # Image IDs must differ across turns, even when both histories start at 1.
+            row["seq"] = (1 << 48) + turn["identifier"] * 4 + row["seq"]
+            row["image"] = True
+            turn["image_seq"] = row["seq"]
         self.reply_texts[reply_id] = reply
         self.reply_texts[turn["note_id"]] = reply
         if hasattr(self.callbacks, "xiaoReplyText"):
@@ -896,6 +909,12 @@ class XiaoClient:
             "truncated": truncated, "ready": bool(reply_pages and ready),
         }
         return compact(result).encode()
+
+    def speech_audio(self, note, message=""):
+        turn = self.current_turn
+        if turn and note == turn["note_id"] and message in ("", note + "-r"):
+            return turn.get("media", {}).get("audio")
+        return None
 
     def speech_text(self, note, message=""):
         if not str(note).startswith(PREFIX):

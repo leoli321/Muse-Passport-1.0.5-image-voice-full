@@ -402,6 +402,18 @@ public final class BridgeService extends Service {
     public XiaoChannel xiaoOpen(String url,String headers) throws Exception {
         return new XiaoChannel(url,headers);
     }
+    public byte[] xiaoImage(String url) throws Exception {
+        return ReplyImage.convert(XiaoMedia.download(url,true,10000,()->{}));
+    }
+
+    public void replyXiaoAudio(long session,String text,long limit,long connection,boolean follow,String url) {
+        if(!speechSupported || connection!=epoch)return;
+        ReplyAudio.Source source=new ReplyAudio.Source(null,null,
+                (ignored,timeout,check)->XiaoMedia.download(url,false,timeout,check));
+        speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),
+                follow && speechFollowSupported,source);
+    }
+
     /** Speak a XiaoZhi reply through Passport's existing speech channel. */
     public void replyXiao(long session,String text,long limit,long connection,boolean follow) {
         if(!speechSupported || connection!=epoch || text==null || text.isEmpty())return;
