@@ -43,6 +43,7 @@ public final class BridgeService extends Service {
     private volatile boolean speechSupported, speechFollowSupported;
     private final BridgeProtocol protocol=new BridgeProtocol();
     private final ArrayDeque<Write> writes=new ArrayDeque<>();
+    private final XiaoUpload upload=new XiaoUpload();
     private boolean busy, refused, scanning, stopping, subscribed;
     private int mtu=23, sequence=1, failures, refusedWrites;
     private volatile long epoch;
@@ -175,7 +176,7 @@ public final class BridgeService extends Service {
         try {
             BridgeProtocol.Message m=protocol.feed(packet);
             if (m==null) return;
-            enqueue(BridgeProtocol.ACK,m.sequence(),new byte[0],null,null);
+            acknowledge(m);
             if (m.type()==BridgeProtocol.CREDENTIALS) {
                 JSONObject info=new JSONObject(new String(m.body(),StandardCharsets.UTF_8));
                 passportLinked=true;
@@ -204,6 +205,35 @@ public final class BridgeService extends Service {
             if (b!=null) python.execute(() -> b.callAttr("feed",m.type(),m.id(),m.body()));
         } catch (Exception e) { retry("蓝牙数据顺序错误，请重连"); }
     }); }
+    private void acknowledge(BridgeProtocol.Message m) {
+        boolean start=false;
+        if (m.type()==BridgeProtocol.OPEN && xiaoEnabled()) {
+            try {
+                JSONObject request=new JSONObject(new String(m.body(),StandardCharsets.UTF_8));
+                String path=request.optString("path");
+                start=("POST".equals(request.optString("verb"))
+                        && ("/chat/stream".equals(path) || path.startsWith("/chat/stream?"))
+                        && "ima-adpcm-16000-v1".equals(request.optString("audio")));
+            } catch (org.json.JSONException ignored) {
+                // The regular bridge handles malformed requests.
+            }
+        }
+        if (!upload.priority(m,start)) {
+            enqueue(BridgeProtocol.ACK,m.sequence(),new byte[0],null,null);
+            return;
+        }
+        // The board waits for each ACK before sending the next message.
+        // Keep one slot available even if the ordinary queue is full.
+        int payload=Math.min(mtu-3,244)-BridgeProtocol.HEADER;
+        int maxFragments=(BridgeProtocol.MAX_MESSAGE+payload-1)/payload;
+        if (rx==null || writes.size()>256+maxFragments) {
+            retry("小智录音确认积压，正在重连…");
+            return;
+        }
+        byte[] ack=BridgeProtocol.packets(BridgeProtocol.ACK,m.sequence(),sequence++ & 65535,new byte[0],mtu).get(0);
+        XiaoUpload.insertAck(writes,busy,new Write(ack,null,null,false));
+        pump();
+    }
     private void updateSdkSettings(String action,String token) {
         if (!running || !subscribed || !sdkSettingsSupported || sdkSettingsPending) {
             sdkSettingsStatus="请先连接支持设备设置的 Passport"; return;
@@ -387,7 +417,7 @@ public final class BridgeService extends Service {
         sdkSettingsPending=false;
         if (gatt!=null) { gatt.disconnect(); gatt.close(); gatt=null; }
         for (Write w:writes) if (w.complete!=null) { w.ok.set(false); w.complete.countDown(); }
-        writes.clear(); busy=false; refusedWrites=0; refused=false; handler.removeCallbacks(writeAgain);
+        writes.clear(); upload.reset(); busy=false; refusedWrites=0; refused=false; handler.removeCallbacks(writeAgain);
         PyObject b=backend; backend=null;
         if (b!=null) python.execute(() -> b.callAttr("stop"));
         if (network!=null) { network.close(); network=null; }

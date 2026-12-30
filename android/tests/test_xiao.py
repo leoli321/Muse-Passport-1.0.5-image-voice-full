@@ -158,17 +158,17 @@ class XiaoTest(unittest.TestCase):
         self.assertFalse(bridge._muse_ready)
         # 1. Recording goes to Xiao only, acknowledged with a synthetic note id.
         bridge.feed(OPEN, 7, b'{"verb":"POST","path":"/chat/stream","audio":"ima-adpcm-16000-v1","end":false}')
+        # 2. Passport ADPCM audio is decoded and sent to Xiao.
+        block = struct.pack("<hBHI", 0, 0, 320, 0) + bytes(160)
+        bridge.feed(DATA, 7, b"\x00" + block)
+        bridge.feed(DATA, 7, b"\x01")
         response = callbacks.wait(RESPONSE, 7)
         status, last = struct.unpack_from("<hB", response)
         self.assertEqual((status, last), (200, 1))
         ack = json.loads(response[3:])
         self.assertEqual(ack["result"]["message_id"], "xz-7")
-        # 2. Passport ADPCM audio is decoded and sent to Xiao.
-        block = struct.pack("<hBHI", 0, 0, 320, 0) + bytes(160)
-        bridge.feed(DATA, 7, b"\x00" + block)
-        bridge.feed(DATA, 7, b"\x01")
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not callbacks.replies:
+        while time.monotonic() < deadline and not any("小智已回复" in s for s in callbacks.xiao_status):
             time.sleep(.05)
         hello = [m for m in callbacks.channel.sent if m.get("type") == "hello"]
         listens = [m for m in callbacks.channel.sent if m.get("type") == "listen"]

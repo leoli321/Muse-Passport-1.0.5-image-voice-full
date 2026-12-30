@@ -82,17 +82,31 @@ class Bridge(MuseBridge):
                 if request.get("verb") != "POST" or request.get("audio") != "ima-adpcm-16000-v1":
                     raise ValueError("Unsupported XiaoZhi stream")
                 self.xiao_mode = True
-                note = self.xiao.begin(identifier)
-                await self._respond(identifier, json.dumps({"ok": True, "result": {"message_id": note}}).encode())
+                # Android ACKs each transport packet separately. A final HTTP
+                # response frees the ESP32 audio slot, so wait for DATA.end.
+                self.xiao.begin(identifier)
                 return
             if local == "/chat/history" and self._selected() and not self.xiao_mode and not self._muse_ready:
                 await self._respond(identifier, self.xiao.history_page(path))
                 return
         if kind in (DATA, CANCEL) and self.xiao_mode:
             # Never pass a stale or misnumbered XiaoZhi audio chunk into Muse.
-            if kind == DATA:
-                self.xiao.feed(identifier, data)
-            else:
+            turn = self.xiao.current_turn
+            if turn is None or turn["identifier"] != identifier:
+                return
+            if kind == CANCEL:
                 self.xiao.cancel(identifier)
+                return
+            if turn["ended"]:
+                return
+            if not data:
+                self.xiao.cancel(identifier)
+                raise ValueError("Missing XiaoZhi DATA flag")
+            self.xiao.feed(identifier, data)
+            if turn["ended"]:
+                # A final packet can also carry the last ADPCM samples.
+                # Return the note immediately, without waiting for cloud STT.
+                reply = {"ok": True, "result": {"message_id": turn["note_id"]}}
+                await self._respond(identifier, json.dumps(reply).encode())
             return
         await super()._command(kind, identifier, data)

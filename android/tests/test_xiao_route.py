@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import xz_companion
-from passport_bridge import CREDENTIALS, OPEN, DATA, READY, ERROR, RESPONSE, PACE, KNOWN_VM, RATE_LIMIT
+from passport_bridge import CREDENTIALS, OPEN, DATA, CANCEL, READY, ERROR, RESPONSE, PACE, KNOWN_VM, RATE_LIMIT
 from xiao_bridge import Bridge
 from test_xiao import FakeChannel, Callbacks, XiaoNetwork
 
@@ -69,15 +69,54 @@ class Route(unittest.TestCase):
 
     def record(self):
         self.bridge.feed(OPEN, 7, b'{"verb":"POST","path":"/chat/stream","audio":"ima-adpcm-16000-v1"}')
-        self.assertIn(b"xz-7",self.device.wait(RESPONSE, 7))
+        eventually(lambda: self.bridge.xiao.active_note()=="xz-7")
+        self.assertNotIn((RESPONSE, 7), self.device.packets)
 
     def finish(self):
         import struct
         block = struct.pack("<hBHI", 0, 0, 320, 0) + bytes(160)
         self.bridge.feed(DATA, 7, bytes([0])+block)
         self.bridge.feed(DATA, 7, bytes([1]))
+        self.assertIn(b"xz-7", self.device.wait(RESPONSE, 7))
         eventually(lambda: self.device.texts)
         self.assertEqual(self.device.texts, [("今天晴天。", 42)])
+
+    def test_audio_slot_stays_open_until_last_payload_exactly_once(self):
+        import struct
+        self.start(False)
+        self.device.wait(READY)
+        self.record()
+        def packet(n):
+            return struct.pack("<hBHI", 0, 0, 320, n)+bytes(160)
+        # 200 x 20ms, packed as on the board in blocks of eight.
+        for first in range(0, 200, 8):
+            self.bridge.feed(DATA, 7, bytes([0])+b"".join(packet(i) for i in range(first, first+8)))
+        eventually(lambda: len(self.bridge.xiao.current_turn["payload"])==200*640)
+        time.sleep(.1)
+        self.assertNotIn((RESPONSE,7),self.device.packets)
+        self.bridge.feed(DATA, 7, bytes([1])+packet(200))
+        self.bridge.feed(DATA, 7, bytes([1]))
+        result=self.device.wait(RESPONSE,7)
+        self.assertEqual(struct.unpack_from("<hB",result),(200,1))
+        self.assertEqual(json.loads(result[3:])["result"]["message_id"],"xz-7")
+        eventually(lambda:self.device.texts)
+        self.assertEqual(len(self.device.channel.pcm),201*640)
+        self.assertEqual(self.device.packets.count((RESPONSE,7)),1)
+
+    def test_cancel_and_stale_end_do_not_ack_or_send_audio(self):
+        self.start(False)
+        self.device.wait(READY)
+        self.record()
+        self.bridge.feed(CANCEL,7,b"")
+        self.bridge.feed(DATA,7,b"\x01")
+        self.bridge.feed(OPEN,8,b'{"verb":"POST","path":"/chat/stream","audio":"ima-adpcm-16000-v1"}')
+        self.bridge.feed(DATA,7,b"\x01")
+        eventually(lambda:self.bridge.xiao.active_note()=="xz-8")
+        time.sleep(.1)
+        self.assertNotIn((RESPONSE,7),self.device.packets)
+        self.assertNotIn((RESPONSE,8),self.device.packets)
+        self.assertIsNone(self.device.channel.pcm)
+        self.assertFalse(self.bridge.xiao.current_turn["ended"])
 
     def test_no_muse_pairing_xiao_is_ready(self):
         self.start(False)
