@@ -47,11 +47,33 @@ public final class BridgeService extends Service {
     private boolean busy, refused, scanning, stopping, subscribed;
     private int mtu=23, sequence=1, failures, refusedWrites;
     private volatile long epoch;
-    private record Write(byte[] packet, CountDownLatch complete, java.util.concurrent.atomic.AtomicBoolean ok, boolean audio) {}
+    private record Write(byte[] packet, CountDownLatch complete, java.util.concurrent.atomic.AtomicBoolean ok, boolean audio, boolean volume) {
+        Write(byte[] packet,CountDownLatch complete,java.util.concurrent.atomic.AtomicBoolean ok,boolean audio){this(packet,complete,ok,audio,false);}
+    }
+    private static volatile BridgeService instance;
+    static volatile String volumeInfo="板子音量  ·  0 至 100";
+    static boolean setBoardVolume(int value){
+        BridgeService service=instance;
+        return service!=null && service.xiaoVolume(value);
+    }
+    public boolean xiaoVolume(int value){
+        if(value<0 || value>100 || !passportLinked || !xiaoEnabled() || stopping)return false;
+        long saved=epoch;
+        return handler.post(()->{
+            if(saved!=epoch || !subscribed || gatt==null || !xiaoEnabled() || writes.size()>256){
+                volumeInfo="调音未发送，请检查连接";return;
+            }
+            volumeInfo="正在调整音量…";
+            writes.addLast(new Write(("volume="+value).getBytes(java.nio.charset.StandardCharsets.US_ASCII),null,null,false,true));
+            pump();
+        });
+    }
+    private static final UUID CONFIG_SERVICE=UUID.fromString("4d757365-0001-4000-8000-6a6f6c6c7900");
+    private static final UUID CONFIG_CMD=UUID.fromString("4d757365-0002-4000-8000-6a6f6c6c7900");
     @Override public void onCreate() {
         super.onCreate();
         speech=SpeechEngine.get(this);
-        thread=new HandlerThread("PassportBLE"); thread.start(); handler=new Handler(thread.getLooper());
+        thread=new HandlerThread("PassportBLE"); thread.start(); handler=new Handler(thread.getLooper()); instance=this;
         adapter=((BluetoothManager)getSystemService(BLUETOOTH_SERVICE)).getAdapter();
         registerBondReceiver();
         NotificationManager nm=getSystemService(NotificationManager.class);
@@ -167,6 +189,10 @@ public final class BridgeService extends Service {
         @Override public void onCharacteristicWrite(BluetoothGatt g,BluetoothGattCharacteristic c,int code) { handler.post(() -> {
             if (g!=gatt || writes.isEmpty()) return;
             Write w=writes.removeFirst(); busy=false;
+            if(w.volume){
+                volumeInfo=code==0?"已发送板子音量 "+new String(w.packet,java.nio.charset.StandardCharsets.US_ASCII).substring(7)+"%":"音量写入失败，请使用板子菜单";
+                pump();return;
+            }
             if (code!=0) { if (w.complete!=null) { w.ok.set(false); w.complete.countDown(); } retry("蓝牙发送失败"); return; }
             if (w.complete!=null) w.complete.countDown(); pump();
         }); }
@@ -298,13 +324,24 @@ public final class BridgeService extends Service {
     private void pump() {
         if (busy || refused || writes.isEmpty() || gatt==null) return;
         busy=true; Write write=writes.peekFirst(); byte[] data=write.packet;
+        BluetoothGattCharacteristic target=rx;
+        if(write.volume){
+            BluetoothGattService config=gatt.getService(CONFIG_SERVICE);
+            target=config==null?null:config.getCharacteristic(CONFIG_CMD);
+            if(target==null || !xiaoEnabled()){
+                busy=false;writes.removeFirst();volumeInfo="请用板子菜单调整音量";handler.post(this::pump);return;
+            }
+        }
         int mode=write.audio?BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE:BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT;
         boolean accepted;
-        if (Build.VERSION.SDK_INT>=33) accepted=gatt.writeCharacteristic(rx,data,mode)==BluetoothStatusCodes.SUCCESS;
-        else { rx.setWriteType(mode); rx.setValue(data); accepted=gatt.writeCharacteristic(rx); }
+        if (Build.VERSION.SDK_INT>=33) accepted=gatt.writeCharacteristic(target,data,mode)==BluetoothStatusCodes.SUCCESS;
+        else { target.setWriteType(mode); target.setValue(data); accepted=gatt.writeCharacteristic(target); }
         if (accepted) { refusedWrites=0; return; }
         busy=false;
         // Android briefly refuses writes while another GATT operation finishes.
+        if(write.volume && refusedWrites>=10){
+            refusedWrites=0;writes.removeFirst();volumeInfo="蓝牙忙，请稍后再调";handler.post(this::pump);return;
+        }
         if (++refusedWrites<=50) { refused=true; handler.postDelayed(writeAgain,20); }
         else retry("蓝牙发送繁忙，正在重连…");
     }
@@ -456,6 +493,9 @@ public final class BridgeService extends Service {
         return getSharedPreferences("passport_ai",0).getBoolean("findPictures",true);
     }
 
+    public byte[] xiaoBingImage(String url) throws Exception {
+        return ReplyImage.convert(XiaoBing.fetch(url));
+    }
     public byte[] xiaoImage(String url) throws Exception {
         return ReplyImage.convert(XiaoMedia.download(url,true,10000,()->{}));
     }
@@ -464,6 +504,11 @@ public final class BridgeService extends Service {
 
     public void replyXiaoAudio(long session,String text,long limit,long connection,boolean follow,String url) {
         if(!speechSupported || connection!=epoch)return;
+        if("radio:0".equals(url)||"radio:1".equals(url)){
+            speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),false,
+                new ReplyAudio.Source(url,null,null));
+            return;
+        }
         ReplyAudio.Source source=new ReplyAudio.Source(null,null,
                 (ignored,timeout,check)->url.startsWith("local-track:")
                     ?LocalTracks.read(this,url.substring(12),check)
@@ -500,6 +545,7 @@ public final class BridgeService extends Service {
         }
     }
     @Override public void onDestroy() {
+        if(instance==this)instance=null;
         stopping=true; running=false;
         handler.post(() -> { clearConnection(); python.shutdown(); thread.quitSafely(); });
         unregisterReceiver(bondReceiver);

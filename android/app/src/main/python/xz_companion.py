@@ -31,7 +31,7 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.42"
+DEFAULT_CLIENT_VERSION = "1.0.43"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
@@ -703,6 +703,16 @@ class XiaoClient:
                             self.callbacks.sentText(transcript, self.connection_epoch)
                         if turn and event.get("final") is not False:
                             self._heard(turn, transcript)
+                            station = self._radio_index(transcript)
+                            if station is not None:
+                                turn["radio"] = station
+                                self._drop_current()
+                                return transcript, ""
+                            volume = re.fullmatch(r"(?:请)?(?:把)?(?:板子)?音量(?:调到|设为|调成|设置为)?(?:百分之)?(100|[0-9]{1,2})[%％]?", transcript.strip(" ，。！？!?"))
+                            if volume and hasattr(self.callbacks, "xiaoVolume"):
+                                ok = self.callbacks.xiaoVolume(int(volume[1]))
+                                self._drop_current()
+                                return transcript, ("已请求调整板子音量到" + volume[1] + "%") if ok else "请先连接板子。"
                             quick = self._clock_reply(transcript)
                             if quick:
                                 self._drop_current()
@@ -807,7 +817,11 @@ class XiaoClient:
                 turn["local_jpeg"] = turn["clip"][0]
         if not turn.get("local_jpeg") and hasattr(self.callbacks, "takeXiaoTrack"):
             track = self.callbacks.takeXiaoTrack()
-            if track and re.fullmatch(r"[a-f0-9-]{36}", str(track)):
+            if track and re.fullmatch(r"radio:[01]", str(track)):
+                turn["radio"] = int(str(track)[-1])
+            elif track and str(track).startswith("study:") and 6 < len(str(track)) <= 600:
+                turn["study"] = str(track)[6:]
+            elif track and re.fullmatch(r"[a-f0-9-]{36}", str(track)):
                 turn["picked_track"] = str(track)
         self.current_turn = turn
         if hasattr(self.callbacks, "sentText"):
@@ -863,6 +877,8 @@ class XiaoClient:
     @staticmethod
     def _music_query(transcript):
         text = (transcript or "").strip(" ，。！？!?")
+        if re.fullmatch(r"(?:请)?再放(?:一次|一遍)(?:音乐|歌曲|歌)(?:试试|吧)?", text):
+            return ""
         if re.search(r"不要|不用|别|不想|停止|取消|然后|[。？]|图片|视频|怎么|为什么|能否|能不能|可以吗|会不会|不能|没有|歌词|介绍|推荐|讲解|暂停", text):
             return None
         text = re.sub(r"^(?:小智[，, ]*)?(?:请|麻烦)?(?:简单|随便|随机)?(?:帮我|给我|为我)?(?:随便|随机)?", "", text)
@@ -914,7 +930,7 @@ class XiaoClient:
             return None
         async def fetch(link):
             try:
-                jpeg = await asyncio.to_thread(self.callbacks.xiaoImage, link)
+                jpeg = await asyncio.to_thread(getattr(self.callbacks, "xiaoBingImage", self.callbacks.xiaoImage), link)
                 if jpeg:
                     return bytes(jpeg)
             except Exception:
@@ -928,6 +944,19 @@ class XiaoClient:
         finally:
             for task in tasks:
                 task.cancel()
+        return None
+
+    def _publish_radio(self, turn, transcript, index):
+        turn["media"] = {"audio": "radio:" + str(index)}
+        self._publish(turn, transcript, "网络广播 · " + ("中国之声", "经济之声")[index])
+        note = turn["note_id"]
+        self.reply_texts[note] = self.reply_texts[note+"-r"] = "电台暂时无法播放，请稍后重试。"
+
+    @staticmethod
+    def _radio_index(text):
+        text = re.sub(r"^(?:小智[，, ]*)?(?:请)?(?:帮我|给我)?", "", text.strip(" ，。！？!?"))
+        if re.fullmatch(r"(?:播放|收听|打开|听|我想听|切到|换到|放)(?:一下)?(?:网络)?(?:(?:收音机|广播|电台)(?:[，,、 ]*(?:中国之声|经济之声))?|(?:中国之声|经济之声)(?:广播|电台)?)(?:吧|一下)?", text):
+            return int("经济之声" in text)
         return None
 
     def _publish_track(self, turn, transcript, token):
@@ -955,6 +984,13 @@ class XiaoClient:
         if turn.get("local_jpeg"):
             turn["payload"] = b""
             self._publish(turn, "", "手机视频预览" if turn.get("clip") else "手机图片")
+            return
+        if "study" in turn or "radio" in turn:
+            turn["payload"] = b""
+            if "study" in turn:
+                self._publish(turn, "学习卡片", turn["study"])
+            else:
+                self._publish_radio(turn, "手机选择电台", turn["radio"])
             return
         if turn.get("picked_track"):
             turn["payload"] = b""
@@ -993,6 +1029,9 @@ class XiaoClient:
         if self.current_turn is not turn:
             return
         media = turn.setdefault("media", {})
+        if "radio" in turn:
+            self._publish_radio(turn, transcript, turn["radio"])
+            return
         if str(media.get("audio", "")).startswith("local-track:"):
             self._publish_track(turn, transcript, media["audio"][12:])
             return
@@ -1084,6 +1123,8 @@ class XiaoClient:
         if hasattr(self.callbacks, "inbox"):
             try:
                 url = media.get("audio", "")
+                if url.startswith("radio:"):
+                    url = ""
                 video = re.search(r"https://[^\s<>\]()]+" + r"\.(?:mp4|webm|m4v)(?:\?[^\s<>\]()]*)?", reply, re.I)
                 self.callbacks.inbox("小智", transcript, reply, video[0] if video else url,
                                      None, bool(video), self.connection_epoch)

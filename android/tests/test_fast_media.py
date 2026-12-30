@@ -36,6 +36,43 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(c._finish(turn), 9 if normal in ("missing","promise") else 2)
         return turn
 
+    async def test_station_voice_and_no_music_hijack(self):
+        for phrase,index in (("小智，打开收音机。",0),("播放经济之声",1),("听中国之声",0),("播放广播中国之声。",0),("打开收音机，经济之声",1),("播放经济之声广播",1)):
+            turn=await self.ask(phrase)
+            self.assertEqual(self.client.speech_audio(turn["note_id"]), "radio:"+str(index))
+            self.assertEqual(len(turn["history"]["rows"]),2)
+        for phrase in ("不要打开收音机","介绍广播的历史","打开电台然后找图片","播放歌曲"):
+            self.assertIsNone(self.client._radio_index(phrase))
+
+    async def test_station_and_study_avoid_upload(self):
+        for value in ("radio:0","radio:1","study:数学 · 平方差公式"):
+            self.device.takeXiaoTrack=lambda:value
+            self.client.converse=AsyncMock(side_effect=AssertionError("unexpected upload"))
+            self.client.begin(len(self.client.histories)+1)
+            turn=self.client.current_turn
+            turn.update(ended=True,payload=bytearray(640))
+            await self.client._finish(turn)
+            self.client.converse.assert_not_called()
+            self.assertEqual(len(turn["history"]["rows"]),2)
+            self.assertFalse(turn["payload"])
+            if value.startswith("radio"):
+                self.assertEqual(self.client.speech_audio(turn["note_id"]),value)
+            else:
+                self.assertEqual(turn["history"]["rows"][-1]["display_text"],value[6:])
+
+    async def test_board_volume_command(self):
+        self.device.xiaoVolume=Mock(return_value=True)
+        turn=await self.ask("把音量调到35%。")
+        self.device.xiaoVolume.assert_called_once_with(35)
+        self.assertIn("35%",turn["history"]["rows"][-1]["display_text"])
+        for q in ("不要把音量调到80","音量调到110","音量降到-20"):
+            await self.ask(q,True)
+        self.device.xiaoVolume.assert_called_once_with(35)
+
+    async def test_repeat_song_does_not_capture_compound(self):
+        self.assertEqual(self.client._music_query("再放一次音乐试试。"),"")
+        self.assertIsNone(self.client._music_query("再放一次音乐，然后发图片。"))
+
     async def test_actual_request_plays_first_selected_track(self):
         self.device.xiaoLocalTrack = Mock(return_value="a"*36)
         turn = await self.ask("简单发一个音乐吧。")

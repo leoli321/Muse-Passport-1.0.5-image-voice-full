@@ -69,7 +69,155 @@ public final class MainActivity extends Activity {
     private android.speech.tts.TextToSpeech reader;
     private int playbackGeneration;
 
+private TextView boardVolume;
+    private void notice(String value){Toast.makeText(this,value,Toast.LENGTH_LONG).show();}
+    private void openApprovals(){
+        Intent open=getPackageManager().getLaunchIntentForPackage("com.facebook.aura");
+        try{
+            if(open==null)open=new Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://muse.ai/"));
+            startActivity(open);
+        }catch(Exception e){notice("请在官方 Muse 中查看待审批请求");}
+    }
+    private void queueFeature(String data){
+        if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先选择小智官方");return;}
+        clipVersion++;
+        BridgeService.nextPicture.set(null);BridgeService.nextClip.set(null);
+        BridgeService.nextTrack.set(data);
+        notice("已准备好。按住板子 OK 一秒再松开，短按停止播放。");
+    }
+    private String queuedLabel(String id){
+        if(id.startsWith("study:"))return "学习卡片";
+        if(id.startsWith("radio:"))return "网络广播";
+        return LocalTracks.title(this,id);
+    }
+    private LinearLayout group(){
+        LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);l.setPadding(dp(18),dp(4),dp(18),dp(12));return l;
+    }
+    private AlertDialog sheet(String title,LinearLayout box){
+        ScrollView v=new ScrollView(this);v.addView(box);
+        return new AlertDialog.Builder(this).setTitle(title).setView(v).setNegativeButton("关闭",null).show();
+    }
+    private void playRadio(int station,TextView label){
+        stopPhone("正在连接"+XiaoRadio.NAMES[station]);
+        label.setText("连接中 · "+XiaoRadio.NAMES[station]);
+        android.media.MediaPlayer mp=new android.media.MediaPlayer();player=mp;
+        try{
+            mp.setAudioAttributes(new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build());
+            mp.setOnErrorListener((m,w,e)->{
+                if(player==m){stopPhone("电台暂不可用，请换台");label.setText("连接失败，请换台或检查网络");}return true;});
+            mp.setOnCompletionListener(m->{if(player==m){stopPhone("已结束");label.setText("直播结束");}});
+            mp.setOnPreparedListener(m->{if(player==m){m.start();label.setText("手机直播 · "+XiaoRadio.NAMES[station]);phoneStatus.setText(label.getText());}});
+            mp.setDataSource(XiaoRadio.LIVE[station]);mp.prepareAsync();
+            tick.postDelayed(()->{if(player==mp&&!mp.isPlaying()){stopPhone("电台连接超时");label.setText("连接超时，请换台");}},18000);
+        }catch(Exception e){stopPhone("手机无法打开电台");label.setText("播放失败");}
+    }
+    private void radioDialog(){
+        LinearLayout box=group();
+        TextView status=text("选择电台后，可在手机播放或发送到板子",15,INK,true);add(box,status,8);
+        RadioGroup stations=new RadioGroup(this);
+        SharedPreferences prefs=getSharedPreferences("passport_radio",0);
+        for(String name:XiaoRadio.NAMES){
+            RadioButton b=new RadioButton(this);b.setId(View.generateViewId());b.setText(name);b.setTextColor(INK);b.setMinHeight(dp(50));stations.addView(b);
+        }
+        int[] selected={Math.max(0,Math.min(1,prefs.getInt("station",0)))};
+        stations.check(stations.getChildAt(selected[0]).getId());
+        stations.setOnCheckedChangeListener((g,id)->{
+            selected[0]=g.indexOfChild(g.findViewById(id));prefs.edit().putInt("station",selected[0]).apply();
+            if(player!=null && phoneStatus.getText().toString().startsWith("手机直播"))playRadio(selected[0],status);
+            else status.setText("已选 · "+XiaoRadio.NAMES[selected[0]]);
+        });add(box,stations,6);
+        Button listen=button("手机播放",true);listen.setOnClickListener(v->playRadio(selected[0],status));add(box,listen,8);
+        Button stop=button("停止手机播放",false);stop.setOnClickListener(v->{stopPhone("已停止");status.setText("手机播放已停止");});add(box,stop,6);
+        Button board=button("准备在板子收听",false);
+        board.setOnClickListener(v->{stopPhone("已停止");queueFeature("radio:"+selected[0]);status.setText("已排队 · "+XiaoRadio.NAMES[selected[0]]+"，按住 OK 一秒再松开");});add(box,board,8);
+        add(box,text("网络直播会使用流量。手机播放时用音量键调节。板子开启回复朗读后可收听，短按 OK 停止。也可以说“打开收音机”或“播放经济之声”。",14,MUTED,false),10);
+        sheet("网络广播",box);
+    }
+    private void changeBoardVolume(){
+        LinearLayout box=group();TextView val=text("目标音量 30%",17,INK,true);add(box,val,12);
+        SeekBar level=new SeekBar(this);level.setMax(100);level.setProgress(30);
+        level.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(SeekBar b,int n,boolean user){val.setText("目标音量 "+n+"%");}
+            public void onStartTrackingTouch(SeekBar b){}
+            public void onStopTrackingTouch(SeekBar b){}
+        });add(box,level,18);add(box,text("仅修改板子扬声器。手机播放请用手机音量键。",14,MUTED,false),14);
+        new AlertDialog.Builder(this).setTitle("设置板子音量").setView(box).setNegativeButton("取消",null)
+                .setPositiveButton("发送设置",(d,n)->{if(!BridgeService.setBoardVolume(level.getProgress()))notice("请先连接 Passport");}).show();
+    }
+    private void studyMenu(){
+        String[] labels=StudyDeck.SUBJECTS.clone();
+        labels[5]="政治 · 道德与法治";
+        new AlertDialog.Builder(this).setTitle("初中复习与软考高级").setItems(labels,(d,n)->study(n)).setNegativeButton("返回",null).show();
+    }
+    private void readCard(String content,boolean english){
+        stopPhone("准备朗读学习卡");
+        int gen=playbackGeneration;
+        reader=new android.speech.tts.TextToSpeech(getApplicationContext(),result->tick.post(()->{
+            if(gen!=playbackGeneration||reader==null)return;
+            Locale loc=english?Locale.US:Locale.SIMPLIFIED_CHINESE;
+            if(result!=0||reader.setLanguage(loc)<0||reader.getVoice()==null||reader.getVoice().isNetworkConnectionRequired()){
+                stopPhone("缺少本地语音");notice("请安装"+(english?"英文":"中文")+"离线语音包");return;
+            }
+            reader.setSpeechRate(english?.83f:1f);
+            reader.speak(content,0,null,"card");
+        }));
+    }
+    private void study(int subject){
+        java.util.List<String[]> deck=StudyDeck.cards(subject);
+        SharedPreferences prefs=getSharedPreferences("xz_cards",0);
+        int[] at={Math.floorMod(prefs.getInt("page"+subject,0),deck.size())};
+        LinearLayout box=group();
+        TextView meta=text("",14,PURPLE,true),q=text("",20,INK,true),a=text("",16,INK,false);
+        add(box,meta,12);add(box,q,14);add(box,a,15);
+        Button answer=button("查看解析",true),speak=button(subject==1?"听英文，跟读练习":"朗读本卡",false);
+        Button next=button("下一张",false),send=button("发到板子",false),star=button("加入复习",false),review=button("复习标记题",false);
+        for(Button b:new Button[]{answer,speak,send,next,star,review})add(box,b,6);
+        Runnable repaint=()->{
+            String[] row=deck.get(at[0]);
+            meta.setText((at[0]+1)+" / "+deck.size()+"     "+row[1]);
+            q.setText(row[2]);a.setText(row[3]);a.setVisibility(View.GONE);answer.setText("查看解析");
+            star.setText(prefs.getBoolean(subject+"_"+at[0],false)?"移出复习":"加入复习");
+            prefs.edit().putInt("page"+subject,at[0]).apply();
+        };
+        repaint.run();
+        answer.setOnClickListener(v->{boolean show=a.getVisibility()!=View.VISIBLE;a.setVisibility(show?View.VISIBLE:View.GONE);answer.setText(show?"隐藏解析":"查看解析");});
+        speak.setOnClickListener(v->readCard(q.getText().toString()+(subject!=1&&a.getVisibility()==View.VISIBLE?"。"+a.getText():""),subject==1));
+        send.setOnClickListener(v->queueFeature("study:"+StudyDeck.SUBJECTS[subject]+" · "+q.getText()+(a.getVisibility()==View.VISIBLE?"\n"+a.getText():"")));
+        star.setOnClickListener(v->{String key=subject+"_"+at[0];boolean mark=!prefs.getBoolean(key,false);prefs.edit().putBoolean(key,mark).apply();star.setText(mark?"移出复习":"加入复习");});
+        next.setOnClickListener(v->{if(reader!=null)stopPhone("已停止");at[0]=(at[0]+1)%deck.size();repaint.run();});
+        review.setOnClickListener(v->{for(int i=1;i<=deck.size();i++){int n=(at[0]+i)%deck.size();if(prefs.getBoolean(subject+"_"+n,false)){at[0]=n;repaint.run();return;}}notice("本科目还没有标记题");});
+        AlertDialog dialog=sheet(StudyDeck.SUBJECTS[subject],box);dialog.setOnDismissListener(d->{if(reader!=null)stopPhone("已停止");});
+    }
+    private void aquarium(){
+        LinearLayout box=group();
+        ReefView reef=new ReefView(this);box.addView(reef,new LinearLayout.LayoutParams(-1,dp(192)));
+        add(box,text("轻触鱼缸暂停或继续。观察鱼尾的摆动和鱼鳍的方向变化。",14,MUTED,false),10);
+        String[] facts={"鱼鳃通过水流进行气体交换，吸收水里的溶解氧。","鱼通过身体和尾部摆动前进，鱼鳍帮助转向和平衡。","水草在有光时可以进行光合作用，昼夜都会进行呼吸作用。","离观察者越远的鱼看起来越小，这是透视效果。"};
+        int[] page={0};TextView fact=text(facts[0],16,INK,true);add(box,fact,12);
+        Button more=button("换一条小知识",false);more.setOnClickListener(v->fact.setText(facts[++page[0]%facts.length]));add(box,more,6);
+        Button send=button("准备鱼缸预览 · 10 帧",true);
+        send.setOnClickListener(v->{
+            int version=++clipVersion;send.setEnabled(false);
+            new Thread(()->{
+                byte[][] frames;
+                try{frames=ReefView.clip();}catch(Exception e){runOnUiThread(()->{send.setEnabled(true);notice("鱼缸预览生成失败");});return;}
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing())return;
+                    send.setEnabled(true);
+                    if(version!=clipVersion||!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))return;
+                    BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
+                    BridgeService.nextClip.set(frames);BridgeService.lastPicture=frames[0];
+                    notice("请按住板子 OK 一秒再松开。旧固件只显示首帧。");
+                });
+            },"ReefPreview").start();
+        });add(box,send,8);
+        add(box,text("手机实时动画。板端需要支持多帧预览的固件，旧固件只显示首帧。",13,MUTED,false),10);
+        sheet("浅海鱼缸",box);
+    }
     private void refreshMedia(boolean xiao){
+        if(boardVolume!=null && !boardVolume.getText().toString().equals(BridgeService.volumeInfo))boardVolume.setText(BridgeService.volumeInfo);
+
         byte[] bytes=BridgeService.lastPicture;
         if(bytes!=shown){
             shown=bytes;
@@ -78,7 +226,7 @@ public final class MainActivity extends Activity {
             photoBox.setVisibility(bitmap==null?View.GONE:View.VISIBLE);
         }
         String id=BridgeService.nextTrack.get();
-        String msg=id==null?SpeechEngine.status:"已排队 · "+LocalTracks.title(this,id)+"，按住板子 OK 一秒再松开";
+        String msg=id==null?SpeechEngine.status:"已排队 · "+queuedLabel(id)+"，按住板子 OK 一秒再松开";
         boardStatus.setText("板子 · "+(msg.isEmpty()?"等待播放":msg));
         sendTrack.setEnabled(xiao && !chosen.isEmpty());
         preview.setEnabled(!chosen.isEmpty());
@@ -223,6 +371,7 @@ public final class MainActivity extends Activity {
         b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(active?PURPLE:0xffeee7f8));
     }
     private void chooseTarget(boolean xiao) {
+        if(!xiao){clipVersion++;BridgeService.nextTrack.set(null);stopPhone("已停止");}
         getSharedPreferences("passport_ai",0).edit().putBoolean("xiaozhi",xiao).apply();
         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
         xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
@@ -256,7 +405,7 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.42",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.43",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -307,6 +456,19 @@ public final class MainActivity extends Activity {
         Button read=button("在手机朗读回复",false);read.setOnClickListener(v->readReply());add(inbox,read,6);
         phoneStatus=text("手机 · 等待播放",14,MUTED,false);add(inbox,phoneStatus,10);
         boardStatus=text("板子 · 等待播放",14,MUTED,false);add(inbox,boardStatus,4);
+        Button approve=button("去批准 · 打开官方 Muse",false);
+        approve.setOnClickListener(v->openApprovals());add(inbox,approve,8);
+        add(inbox,text("在官方 Muse 核对待审批事项，确认或拒绝。",13,MUTED,false),4);
+        add(xiaoPanel,text("小智工具",17,INK,true),14);
+        Button studyButton=button("学习卡 · 初中六科与软考高级",true);
+        studyButton.setOnClickListener(v->studyMenu());add(xiaoPanel,studyButton,8);
+        Button fish=button("3D 鱼缸 · 浅海观察",false);
+        fish.setOnClickListener(v->aquarium());add(xiaoPanel,fish,6);
+        Button radio=button("网络广播 · 选台收听",false);
+        radio.setOnClickListener(v->radioDialog());add(xiaoPanel,radio,6);
+        Button speaker=button("设置板子音量",false);
+        speaker.setOnClickListener(v->changeBoardVolume());add(xiaoPanel,speaker,6);
+        boardVolume=text(BridgeService.volumeInfo,13,MUTED,false);add(xiaoPanel,boardVolume,5);
         add(xiaoPanel,text("本地音乐",16,INK,true),14);
         trackLabel=text("尚未选曲",16,PURPLE,true);add(xiaoPanel,trackLabel,6);
         Button list=button("查看曲目并选歌",false);list.setOnClickListener(v->chooseTrack());add(xiaoPanel,list,6);
@@ -321,17 +483,8 @@ public final class MainActivity extends Activity {
             BridgeService.nextTrack.set(chosen);
             boardStatus.setText("已准备，按住板子 OK 一秒再松开");
         });add(xiaoPanel,sendTrack,6);
-        Button cancelSong=button("取消待播曲目",false);
+        Button cancelSong=button("取消待发曲目、广播或学习卡",false);
         cancelSong.setOnClickListener(v->BridgeService.nextTrack.set(null));add(xiaoPanel,cancelSong,6);
-        add(xiaoPanel,text("图片传输",16,INK,true),14);
-        CheckBox findPictures=new CheckBox(this);
-        findPictures.setText("小智没给图片时，用必应搜索图片");
-        findPictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("findPictures",true));
-        findPictures.setOnCheckedChangeListener((btn,on)->{
-            getSharedPreferences("passport_ai",0).edit().putBoolean("findPictures",on).apply();
-            BridgeService.xiaoReload.incrementAndGet();
-        });
-        add(xiaoPanel,findPictures,6);
         Button music=button("选择本地音乐（可多选）",false);
         music.setOnClickListener(v->{
             try {startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -345,6 +498,16 @@ public final class MainActivity extends Activity {
         Button forget=button("清除本地音乐列表",false);
         forget.setOnClickListener(v->{stopPhone("已停止");chosen="";trackLabel.setText("尚未选曲");BridgeService.nextTrack.set(null);LocalTracks.save(this,null);Toast.makeText(this,"已清除列表，原文件保留",Toast.LENGTH_SHORT).show();});
         add(xiaoPanel,forget,6);
+        add(xiaoPanel,text("图片传输",16,INK,true),14);
+        CheckBox findPictures=new CheckBox(this);
+        findPictures.setText("小智没给图片时，用必应搜索图片");
+        findPictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("findPictures",true));
+        findPictures.setOnCheckedChangeListener((btn,on)->{
+            getSharedPreferences("passport_ai",0).edit().putBoolean("findPictures",on).apply();
+            BridgeService.xiaoReload.incrementAndGet();
+        });
+        add(xiaoPanel,findPictures,6);
+
         CheckBox musePictures=new CheckBox(this);
         musePictures.setText("图片获取失败时，将这次录音转给 Muse");
         musePictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("musePictures",true));

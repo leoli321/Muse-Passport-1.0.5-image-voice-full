@@ -155,7 +155,11 @@ final class SpeechEngine {
         Encoder encoder=null;
         try {
             run.check();encoder=new Encoder(run);status="正在播放音频";ReplyAudio.result="正在下载或播放";
-            ReplyAudio.play(audio,context.getCacheDir(),encoder::feed,run::check,c->{call=c;if(c!=null && run.cancelled)c.cancel();});
+            if("radio:0".equals(audio.url)||"radio:1".equals(audio.url)){
+                int station=audio.url.charAt(6)-'0';
+                status="接收直播 · "+XiaoRadio.NAMES[station];
+                XiaoRadio.play(station,context.getCacheDir(),encoder::feed,run::check,c->{call=c;if(c!=null && run.cancelled)c.cancel();});
+            } else ReplyAudio.play(audio,context.getCacheDir(),encoder::feed,run::check,c->{call=c;if(c!=null && run.cancelled)c.cancel();});
             encoder.finish();send(run,1,new byte[0]);finished(run);
             status=run.state==2?"Muse 语音播放完成":run.state==5?"音频播放失败":"播放已停止";
             ReplyAudio.record(run.state==2?status:stopped(run));
