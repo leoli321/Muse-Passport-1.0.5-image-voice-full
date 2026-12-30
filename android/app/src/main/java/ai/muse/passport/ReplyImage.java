@@ -43,6 +43,31 @@ final class ReplyImage {
 
     private ReplyImage() {}
 
+    static byte[] selected(InputStream in) throws IOException {
+        byte[] data = readLimited(in);
+        return data == null ? null : convert(data);
+    }
+
+    static byte[] testCard() {
+        Bitmap bmp = Bitmap.createBitmap(240, 152, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        canvas.drawColor(0xff17233d);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int[] colors = {0xffef5350,0xffffc857,0xff26c692,0xff47b7fe,0xffbe92fc};
+        for (int i=0; i<colors.length; i++) {
+            paint.setColor(colors[i]);
+            canvas.drawRoundRect(14+i*43,14,53+i*43,89,6,6,paint);
+        }
+        paint.setColor(Color.WHITE);
+        paint.setTextSize(22);
+        paint.setTextAlign(Paint.Align.CENTER);
+        canvas.drawText("Passport   1.0.38",120,127,paint);
+        ByteArrayOutputStream buffer=new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG,QUALITY,buffer);
+        bmp.recycle();
+        return buffer.toByteArray();
+    }
+
     static byte[] convert(byte[] raw) {
         byte[] jpeg;
         try {

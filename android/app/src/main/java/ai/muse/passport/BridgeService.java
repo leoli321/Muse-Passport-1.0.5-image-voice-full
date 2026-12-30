@@ -402,6 +402,15 @@ public final class BridgeService extends Service {
     public XiaoChannel xiaoOpen(String url,String headers) throws Exception {
         return new XiaoChannel(url,headers);
     }
+    static final java.util.concurrent.atomic.AtomicReference<byte[]> nextPicture =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    public byte[] takeXiaoPicture() { return nextPicture.getAndSet(null); }
+
+    public boolean xiaoPictureSearch() {
+        return getSharedPreferences("passport_ai",0).getBoolean("findPictures",false);
+    }
+
     public byte[] xiaoImage(String url) throws Exception {
         return ReplyImage.convert(XiaoMedia.download(url,true,10000,()->{}));
     }

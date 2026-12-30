@@ -31,7 +31,7 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.37"
+DEFAULT_CLIENT_VERSION = "1.0.38"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
@@ -708,6 +708,10 @@ class XiaoClient:
             "error": "",
             "ended": False,
         }
+        if hasattr(self.callbacks, "takeXiaoPicture"):
+            local = self.callbacks.takeXiaoPicture()
+            if local is not None:
+                turn["local_jpeg"] = bytes(local)
         self.current_turn = turn
         self.finish_task = None
         self.status("小智正在听…")
@@ -744,7 +748,30 @@ class XiaoClient:
         self.status("等待小智对话")
         return True
 
+    async def _picture_search(self, query):
+        headers = compact({"User-Agent": SEARCH_UA, "Accept": "text/html", "Accept-Language": "zh-CN"})
+        url = "https://www.bing.com/images/search?adlt=strict&count=8&q=" + quote_plus(query)
+        response = json.loads(await asyncio.to_thread(self.network.http, "GET", url, headers, ""))
+        if response.get("status") != 200:
+            return None
+        for link in xiao_media.thumbnails(response.get("body") or ""):
+            try:
+                jpeg = await asyncio.to_thread(self.callbacks.xiaoImage, link)
+                if jpeg:
+                    return bytes(jpeg)
+            except Exception:
+                continue
+        return None
+
     async def _finish(self, turn):
+        if self.current_turn is not turn:
+            return
+        if turn.get("local_jpeg"):
+            self._publish(turn, "", "手机图片")
+            return
+        await self._finish_cloud(turn)
+
+    async def _finish_cloud(self, turn):
         pcm = bytes(turn["payload"])
         error = turn["error"]
         if not error and len(pcm) < 320:
@@ -772,6 +799,28 @@ class XiaoClient:
             return
         media = turn.setdefault("media", {})
         reply = xiao_media.parse(reply, media)
+        query = xiao_media.picture_query(transcript)
+        if query and not media and hasattr(self.callbacks, "xiaoPictureSearch"):
+            if self.callbacks.xiaoPictureSearch():
+                self.status("手机正在查找图片…")
+                try:
+                    jpeg = await asyncio.wait_for(self._picture_search(query), 13)
+                except Exception:
+                    jpeg = None
+                if self.current_turn is not turn:
+                    return
+                if jpeg:
+                    turn["local_jpeg"] = jpeg
+                    reply = query + "的图片"
+                    self.sources("图片来源：必应图片搜索 · " + query)
+                else:
+                    reply = "手机没找到可用图片，请换关键词或在手机上选图。"
+            else:
+                reply = "小智没有返回图片。请在手机端开启必应图片搜索，或直接选图。"
+        self._publish(turn, transcript, reply)
+
+    def _publish(self, turn, transcript, reply):
+        media = turn.get("media", {})
         history = turn["history"]
         if transcript:
             self._append_row(history, {
@@ -789,7 +838,7 @@ class XiaoClient:
             "display_text_ready": True,
             "reply_to_message_id": turn["note_id"],
         })
-        if media.get("image"):
+        if media.get("image") or turn.get("local_jpeg"):
             row = history["rows"][-1]
             # Image IDs must differ across turns, even when both histories start at 1.
             row["seq"] = (1 << 48) + turn["identifier"] * 4 + row["seq"]
@@ -799,7 +848,7 @@ class XiaoClient:
         self.reply_texts[turn["note_id"]] = reply
         if hasattr(self.callbacks, "xiaoReplyText"):
             self.callbacks.xiaoReplyText(reply, self.connection_epoch)
-        self.status("小智已回复 · 可在 Passport 上翻阅")
+        self.status("图片已准备，等待板子请求" if turn.get("image_seq") else "小智已回复 · 可在 Passport 上翻阅")
 
     def _store_reply(self, turn, text):
         history = turn["history"]

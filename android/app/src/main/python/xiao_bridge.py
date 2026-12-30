@@ -81,16 +81,21 @@ class Bridge(MuseBridge):
             size = int(query.get("n", ["1800"])[0])
             if off < 0 or not 0 < size <= 1800:
                 raise ValueError()
-            if "jpeg" not in turn:
-                url = turn["media"]["image"]
-                turn["jpeg"] = asyncio.create_task(asyncio.to_thread(self.callbacks.xiaoImage, url))
-            jpeg = await asyncio.shield(turn["jpeg"])
-            if jpeg and self.xiao.current_turn is turn and off < len(jpeg):
-                await self._respond(identifier, bytes(jpeg[off:off + size]))
+            jpeg = turn.get("local_jpeg")
+            if not jpeg:
+                if "jpeg" not in turn:
+                    url = turn["media"]["image"]
+                    turn["jpeg"] = asyncio.create_task(asyncio.to_thread(self.callbacks.xiaoImage, url))
+                jpeg = await asyncio.shield(turn["jpeg"])
+            if jpeg and self.xiao.current_turn is turn and off <= len(jpeg):
+                await self._respond(identifier, bytes(jpeg)[off:off + size])
+                if off + size >= len(jpeg):
+                    self.xiao.status("已发送图片数据，请在朗读结束后查看板子")
                 return
         except Exception:
             pass
         if self.xiao.current_turn is turn:
+            turn.pop("jpeg", None)
             self.xiao.status("小智图片加载失败，请检查链接是否可直接下载")
         await self.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
 

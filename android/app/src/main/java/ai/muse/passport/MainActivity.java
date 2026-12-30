@@ -47,7 +47,8 @@ public final class MainActivity extends Activity {
         settingsState.setText(BridgeService.sdkSettingsStatus);
         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
         boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
-        xiaoStateText.setText(BridgeService.xiaoState);
+        xiaoStateText.setText(BridgeService.nextPicture.get()!=null && xiao
+                ? "图片已准备，按住板子 OK 一秒再松开" : BridgeService.xiaoState);
         xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
         reloadXiao.setEnabled(BridgeService.passportLinked);
         String last=BridgeService.xiaoReply;
@@ -127,7 +128,7 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.37",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.38",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -152,6 +153,30 @@ public final class MainActivity extends Activity {
         xiaoReplyText.setPadding(dp(14),dp(12),dp(14),dp(12));
         xiaoReplyText.setBackground(background(0xfff6f3fc,14));
         add(xiaoPanel,xiaoReplyText,6);
+        add(xiaoPanel,text("图片传输",16,INK,true),14);
+        CheckBox findPictures=new CheckBox(this);
+        findPictures.setText("小智没给图片时，用必应搜索图片");
+        findPictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("findPictures",false));
+        findPictures.setOnCheckedChangeListener((btn,on)->getSharedPreferences("passport_ai",0)
+                .edit().putBoolean("findPictures",on).apply());
+        add(xiaoPanel,findPictures,6);
+        add(xiaoPanel,text("开启后说“找一张熊猫图片”，手机会把图片关键词发给必应。也可选本地照片或测试图，连接后按住板子 OK 一秒再松开。该次录音和照片不上传。请等朗读结束再看图。",13,MUTED,false),6);
+        Button test=button("准备测试图",false);
+        test.setOnClickListener(v->queuePicture(ReplyImage.testCard()));
+        add(xiaoPanel,test,8);
+        Button pick=button("从手机选择图片",false);
+        pick.setOnClickListener(v->{
+            try { startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"),38); }
+            catch(ActivityNotFoundException e){ Toast.makeText(this,"无法打开图片选择器",Toast.LENGTH_SHORT).show(); }
+        });
+        add(xiaoPanel,pick,6);
+        Button cancelPicture=button("取消待发图片",false);
+        cancelPicture.setOnClickListener(v->{
+            BridgeService.nextPicture.set(null);
+            Toast.makeText(this,"已取消",Toast.LENGTH_SHORT).show();
+        });
+        add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
         add(xiaoPanel,text("小智回复带有公开 HTTPS 图片或音频直链时，手机会下载并转给板子。只有文字时仍会朗读。\n在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
         Button console=button("打开小智控制台",false);
@@ -310,7 +335,24 @@ public final class MainActivity extends Activity {
         for(int i=0;i<p.length;i++)if(!p[i].equals(Manifest.permission.POST_NOTIFICATIONS) && results[i]!=PackageManager.PERMISSION_GRANTED){Toast.makeText(this,"需要蓝牙权限才能选择和连接 Passport",Toast.LENGTH_LONG).show();return;}
         continueAction(); // Notification refusal does not block the foreground service.
     }
-    @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(request==2 && result==RESULT_OK)continueAction();}
+    private void queuePicture(byte[] jpeg) {
+        BridgeService.nextPicture.set(jpeg);
+        Toast.makeText(this,jpeg==null?"图片读取失败，请选择 8 MB 以内的图片":"已准备好，请在小智模式按住 OK 一秒再松开",Toast.LENGTH_LONG).show();
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==2 && result==RESULT_OK)continueAction();
+        if(request==38 && result==RESULT_OK && data!=null && data.getData()!=null) {
+            android.net.Uri uri=data.getData();
+            if(!"content".equals(uri.getScheme())) {queuePicture(null);return;}
+            new Thread(()->{
+                try(java.io.InputStream in=getContentResolver().openInputStream(uri)){
+                    byte[] jpeg=ReplyImage.selected(in);
+                    runOnUiThread(()->queuePicture(jpeg));
+                }catch(Exception e){runOnUiThread(()->queuePicture(null));}
+            },"PassportPicture").start();
+        }
+    }
     @Override protected void onSaveInstanceState(Bundle out){out.putBoolean("connect_after_selection",connectAfterSelection);super.onSaveInstanceState(out);}
     @Override public void onResume(){super.onResume();SpeechEngine.get(this).checkSystemVoice();tick.post(refresh);}
     @Override public void onPause(){tick.removeCallbacks(refresh);if(picker!=null)picker.dismiss();stopScan();super.onPause();}
