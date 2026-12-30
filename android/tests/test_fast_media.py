@@ -33,8 +33,40 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
                         c.turn_queue.put_nowait({"type":"tts","state":"stop"})
             return True
         c._send_event = send
-        await asyncio.wait_for(c._finish(turn), 9 if normal == "missing" else 2)
+        await asyncio.wait_for(c._finish(turn), 9 if normal in ("missing","promise") else 2)
         return turn
+
+    async def test_actual_request_plays_first_selected_track(self):
+        self.device.xiaoLocalTrack = Mock(return_value="a"*36)
+        turn = await self.ask("简单发一个音乐吧。")
+        self.device.xiaoLocalTrack.assert_called_once_with("")
+        self.assertEqual(self.client.speech_audio(turn["note_id"]), "local-track:"+"a"*36)
+
+    async def test_transcript_before_reply_and_no_false_playback(self):
+        self.device.xiaoLocalTrack = Mock(return_value="")
+        job = asyncio.create_task(self.ask("简单发一个音乐吧。", "promise"))
+        await asyncio.sleep(.25)
+        def row(cursor):
+            return json.loads(self.client.history_page("/chat/history?after_seq="+str(cursor)))["result"]["chat_events"][0]
+        self.assertFalse(job.done())
+        sent = row(1)
+        self.assertEqual(sent["event_name"], "message.user")
+        self.assertEqual(sent["display_text"], "简单发一个音乐吧。")
+        turn = await job
+        self.assertEqual(len(turn["history"]["rows"]), 2)
+        self.assertIn("没有收到可播放的音频",row(sent["seq"])["display_text"])
+        self.assertIsNone(self.client.speech_audio(turn["note_id"]))
+
+    async def test_voice_failure_after_stt_is_visible(self):
+        self.client.begin(19)
+        turn = self.client.current_turn
+        self.client._heard(turn,"已识别的话")
+        self.client._store_reply(turn,"连接断开")
+        self.assertEqual([r["display_text"] for r in turn["history"]["rows"]],["已识别的话","连接断开"])
+
+    async def test_non_music_is_not_hijacked(self):
+        for words in ("播放新闻", "播放故事", "不要播放音乐", "播放语音", "能不能播放音乐", "给我发一个图片"):
+            self.assertIsNone(self.client._music_query(words))
 
     async def test_missing_stop_keeps_text(self):
         self.device.sentText = Mock()

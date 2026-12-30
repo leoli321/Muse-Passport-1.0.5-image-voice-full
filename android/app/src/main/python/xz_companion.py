@@ -31,7 +31,7 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.41"
+DEFAULT_CLIENT_VERSION = "1.0.42"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
@@ -650,6 +650,11 @@ class XiaoClient:
                     now = time.monotonic()
                     remaining = deadline - now
                     active = self.current_turn or {}
+                    if active.get("music_deadline"):
+                        if media.get("audio") or now >= active["music_deadline"]:
+                            self._drop_current()
+                            return transcript, "收到音频。" if media.get("audio") else self._no_music(transcript)
+                        remaining = min(remaining, active["music_deadline"] - now)
                     voice = getattr(channel, "receivingVoice", lambda: False)()
                     if voice:
                         last_progress = now
@@ -684,6 +689,8 @@ class XiaoClient:
                     if kind in ("image", "audio", "tts", "llm"):
                         xiao_media.collect(event, media)
                     if kind in ("__closed__", "goodbye"):
+                        if active.get("music_deadline") and not media.get("audio"):
+                            return transcript, self._no_music(transcript)
                         if sentences or llm_text or media or active.get("local_jpeg"):
                             break
                         if transcript and xiao_media.picture_query(transcript):
@@ -695,6 +702,7 @@ class XiaoClient:
                         if hasattr(self.callbacks, "sentText"):
                             self.callbacks.sentText(transcript, self.connection_epoch)
                         if turn and event.get("final") is not False:
+                            self._heard(turn, transcript)
                             quick = self._clock_reply(transcript)
                             if quick:
                                 self._drop_current()
@@ -705,6 +713,11 @@ class XiaoClient:
                                 media["audio"] = track
                                 self._drop_current()
                                 return transcript, "本地音乐播放失败，请检查文件或重新选择。"
+                            if self._music_query(transcript) is not None:
+                                # A spoken promise isn't playable audio. Allow a short
+                                # window for an actual media event, even after TTS.
+                                turn["music_deadline"] = time.monotonic() + 5
+                                self.status("已识别点歌，等待音频…")
                             query = xiao_media.picture_query(transcript)
                             if query and self.picture_enabled() and "picture_search" not in turn:
                                 turn["prefetch"] = asyncio.create_task(self._find_once(turn, query))
@@ -726,6 +739,11 @@ class XiaoClient:
                                              and text.rstrip().endswith("...")):
                                 sentences.append(text)
                         elif state == "stop":
+                            if active.get("music_deadline") and not media.get("audio"):
+                                # Parse any audio link embedded in the text before waiting.
+                                xiao_media.parse("".join(sentences) or llm_text, media)
+                                if not media.get("audio"):
+                                    continue
                             if sentences or llm_text or media or active.get("local_jpeg"):
                                 break
                             if transcript and xiao_media.picture_query(transcript):
@@ -842,14 +860,28 @@ class XiaoClient:
             return time.strftime("今天是%m月%d日，星期", now) + "一二三四五六日"[now.tm_wday] + "。"
         return None
 
-    def _track(self, transcript):
-        text = transcript.strip(" ，。！？!?")
-        match = re.fullmatch(r"(?:小智[，, ]*)?(?:请)?(?:帮我|给我)?(?:播放|放一首|来一首)(.{1,64})", text)
-        if not match or re.search(r"不要|停止|取消|然后|[，。？,]|图片|视频|怎么|为什么", text):
+    @staticmethod
+    def _music_query(transcript):
+        text = (transcript or "").strip(" ，。！？!?")
+        if re.search(r"不要|不用|别|不想|停止|取消|然后|[。？]|图片|视频|怎么|为什么|能否|能不能|可以吗|会不会|不能|没有|歌词|介绍|推荐|讲解|暂停", text):
             return None
-        query = re.sub(r"^(?:一首|一下|本地音乐|歌曲)+", "", match[1]).strip()
-        if query in ("音乐", "歌", "本地歌曲"):
-            query = ""
+        text = re.sub(r"^(?:小智[，, ]*)?(?:请|麻烦)?(?:简单|随便|随机)?(?:帮我|给我|为我)?(?:随便|随机)?", "", text)
+        text = re.sub(r"(?:给我听|听听|一下|吧|好吗|可以吗)+$", "", text)
+        if re.fullmatch(r"(?:播放|放|来|发|发送|点播|听|我想听)(?:给我)?(?:一首|首|一个|个|一段|段|点|一些|一下|一曲)?(?:本地)?(?:音乐|歌|歌曲|乐曲)",text):
+            return ""
+        match = re.fullmatch(r"(?:播放|放一首|来一首|点播)(.{1,64})", text)
+        if not match or re.search(r"[，,]|新闻|广播|故事|视频|语音|录音|播客|笑话|天气|电台|提醒|闹钟|电影", text):
+            return None
+        return re.sub(r"^(?:一首|一下|本地音乐|歌曲)+", "", match[1]).strip()
+
+    @staticmethod
+    def _no_music(transcript):
+        return "没有收到可播放的音频。请在手机伴侣选择本地音乐后再点歌。"
+
+    def _track(self, transcript):
+        query = self._music_query(transcript)
+        if query is None:
+            return None
         try:
             token = str(self.callbacks.xiaoLocalTrack(query) or "")
             if re.fullmatch(r"[a-f0-9-]{36}", token):
@@ -906,6 +938,18 @@ class XiaoClient:
         self.reply_texts[note] = self.reply_texts[note+"-r"] = "本地音乐播放失败，请检查文件或重新选择。"
 
     async def _finish(self, turn):
+        try:
+            await self._finish_impl(turn)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self.current_turn is turn:
+                self._store_reply(turn, "手机处理回复失败，请检查伴侣连接。")
+                self.log("reply processing failed: " + type(exc).__name__)
+        finally:
+            turn["payload"] = b""
+
+    async def _finish_impl(self, turn):
         if self.current_turn is not turn:
             return
         if turn.get("local_jpeg"):
@@ -914,6 +958,7 @@ class XiaoClient:
             return
         if turn.get("picked_track"):
             turn["payload"] = b""
+            self._heard(turn, "已收到手机点歌请求")
             self._publish_track(turn, "", turn["picked_track"])
             return
         try:
@@ -952,6 +997,8 @@ class XiaoClient:
             self._publish_track(turn, transcript, media["audio"][12:])
             return
         reply = xiao_media.parse(reply, media)
+        if self._music_query(transcript) is not None:
+            reply = "收到音乐音频。" if media.get("audio") else self._no_music(transcript)
         query = xiao_media.picture_query(transcript)
         if turn.get("prefetch") and not turn["prefetch"].done():
             await turn["prefetch"]
@@ -1016,17 +1063,23 @@ class XiaoClient:
                 reply = "小智没有返回图片。请在手机端开启必应图片搜索，或直接选图。"
         self._publish(turn, transcript, reply)
 
+    def _heard(self, turn, transcript):
+        # The ESP32 polls /chat/history while the model is still thinking.
+        # Publish one user row now so it can leave the "sending" caption.
+        if not transcript or turn is not self.current_turn:
+            return
+        history = turn["history"]
+        if history["rows"]:
+            return
+        self._append_row(history, {
+            "event_name":"message.user", "message_id":turn["note_id"],
+            "display_text":transcript, "display_text_ready":True, "reply_to_message_id":"",
+        })
+
     def _publish(self, turn, transcript, reply):
         media = turn.get("media", {})
         history = turn["history"]
-        if transcript:
-            self._append_row(history, {
-                "event_name": "message.user",
-                "message_id": turn["note_id"],
-                "display_text": transcript,
-                "display_text_ready": True,
-                "reply_to_message_id": "",
-            })
+        self._heard(turn, transcript)
         reply_id = turn["note_id"] + "-r"
         if hasattr(self.callbacks, "inbox"):
             try:
@@ -1064,7 +1117,7 @@ class XiaoClient:
 
     def _store_reply(self, turn, text):
         history = turn["history"]
-        if history["rows"]:
+        if any(r["event_name"] == "message.assistant" for r in history["rows"]):
             return
         reply_id = turn["note_id"] + "-r"
         self._append_row(history, {
