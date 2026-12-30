@@ -377,7 +377,7 @@ public final class BridgeService extends Service {
         return value;
     }
     public boolean xiaoSearch() {
-        return getSharedPreferences("passport_ai",0).getBoolean("news",false);
+        return getSharedPreferences("passport_ai",0).getBoolean("news",true);
     }
     public int xiaoReloadId() { return xiaoReload.get(); }
     public void xiaoStateFor(String text, long connection) {
@@ -408,7 +408,7 @@ public final class BridgeService extends Service {
     public byte[] takeXiaoPicture() { return nextPicture.getAndSet(null); }
 
     public boolean xiaoPictureSearch() {
-        return getSharedPreferences("passport_ai",0).getBoolean("findPictures",false);
+        return getSharedPreferences("passport_ai",0).getBoolean("findPictures",true);
     }
 
     public byte[] xiaoImage(String url) throws Exception {

@@ -58,9 +58,9 @@ public final class MainActivity extends Activity {
             state.setText(BridgeService.passportLinked?"Passport 蓝牙已连接":BridgeService.status);
             stateHint.setText(BridgeService.passportLinked?"当前使用小智，按住 OK 说话。":"请先连接 Passport。");
         }
-        xiaoSourcesText.setText(BridgeService.xiaoSources.isEmpty()?"小智联网搜索：在下方勾选后生效":BridgeService.xiaoSources);
+        xiaoSourcesText.setText(BridgeService.xiaoSources.isEmpty()?"联网搜索可在下方关闭。搜索时会向必应发送关键词。":BridgeService.xiaoSources);
         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
-        boolean news=getSharedPreferences("passport_ai",0).getBoolean("news",false);
+        boolean news=getSharedPreferences("passport_ai",0).getBoolean("news",true);
         if(xiaoNews.isChecked()!=news)xiaoNews.setChecked(news);
         speechState.setText(SpeechEngine.status);
         speechState.setVisibility(SpeechEngine.status.isEmpty()?View.GONE:View.VISIBLE);
@@ -128,7 +128,7 @@ public final class MainActivity extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.38",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.39",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -156,11 +156,11 @@ public final class MainActivity extends Activity {
         add(xiaoPanel,text("图片传输",16,INK,true),14);
         CheckBox findPictures=new CheckBox(this);
         findPictures.setText("小智没给图片时，用必应搜索图片");
-        findPictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("findPictures",false));
+        findPictures.setChecked(getSharedPreferences("passport_ai",0).getBoolean("findPictures",true));
         findPictures.setOnCheckedChangeListener((btn,on)->getSharedPreferences("passport_ai",0)
                 .edit().putBoolean("findPictures",on).apply());
         add(xiaoPanel,findPictures,6);
-        add(xiaoPanel,text("开启后说“找一张熊猫图片”，手机会把图片关键词发给必应。也可选本地照片或测试图，连接后按住板子 OK 一秒再松开。该次录音和照片不上传。请等朗读结束再看图。",13,MUTED,false),6);
+        add(xiaoPanel,text("默认开启。说“找一张熊猫图片”，手机会把图片关键词发给必应。也可选本地照片或测试图，连接后按住板子 OK 一秒再松开。该次录音和照片不上传。请等朗读结束再看图。",13,MUTED,false),6);
         Button test=button("准备测试图",false);
         test.setOnClickListener(v->queuePicture(ReplyImage.testCard()));
         add(xiaoPanel,test,8);
@@ -188,7 +188,12 @@ public final class MainActivity extends Activity {
         });add(xiaoPanel,reloadXiao,8);
         xiaoSourcesText=text("",13,MUTED,false);add(xiaoPanel,xiaoSourcesText,12);
         xiaoNews=new CheckBox(this);xiaoNews.setText("允许小智联网搜索（回复可能引用网络结果）");xiaoNews.setTextSize(14);xiaoNews.setTextColor(INK);
-        xiaoNews.setOnCheckedChangeListener((b,checked)->getSharedPreferences("passport_ai",0).edit().putBoolean("news",checked).apply());
+        xiaoNews.setChecked(getSharedPreferences("passport_ai",0).getBoolean("news",true));
+        xiaoNews.setOnCheckedChangeListener((b,checked)->{
+            getSharedPreferences("passport_ai",0).edit().putBoolean("news",checked).apply();
+            // The server queries the available tools when a session starts.
+            BridgeService.xiaoReload.incrementAndGet();
+        });
         add(xiaoPanel,xiaoNews,10);
         add(xiaoPanel,text("首次使用时，如上方出现绑定码，请在小智控制台添加设备。实际模型以控制台为准。",13,MUTED,false),8);
         LinearLayout device=card(box,16);

@@ -119,9 +119,13 @@ public final class XiaoChannel implements AutoCloseable {
                 if (count == OPUS_FRAME_SAMPLES) {
                     if (!sendFrame(encoder, frame)) return false;
                     count = 0;
-                    // Pace frames roughly in real time so server VAD sees an
-                    // ordinary microphone stream instead of a burst.
-                    try { Thread.sleep(18); } catch (InterruptedException error) {
+                    // Manual recordings have already finished. Pace only between
+                    // frames and back off if OkHttp has pending writes.
+                    if (i + 1 == samples) break;
+                    WebSocket live = socket;
+                    if (live == null || closed.get()) return false;
+                    try { Thread.sleep(XiaoPacing.delayMs(live.queueSize())); }
+                    catch (InterruptedException error) {
                         Thread.currentThread().interrupt();
                         return false;
                     }
