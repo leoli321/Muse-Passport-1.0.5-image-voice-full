@@ -8,7 +8,7 @@ import java.util.List;
 public final class BridgeProtocol {
     public static final int HELLO=1, CREDENTIALS=2, READY=3, OPEN=4, DATA=5, CANCEL=6,
             RESPONSE=7, ACK=8, TOKENS=9, ERROR=10, TEXT=11, SDK_SETTINGS=12,
-            SPEECH_REQUEST=13, SPEECH_DATA=14, SPEECH_STATUS=15;
+            SPEECH_REQUEST=13, SPEECH_DATA=14, SPEECH_STATUS=15, CAST_AUDIO=16;
     public static final int MAX_MESSAGE=8192, HEADER=8;
     public record Message(int type, int id, int sequence, byte[] body) {}
     private ByteArrayOutputStream buffer;

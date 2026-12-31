@@ -20,6 +20,7 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_speech.h"
+#include "muse_cast_audio.h"
 #include "esp_app_desc.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -29,7 +30,7 @@
 #define SLOTS 4
 #define UUID(x) BLE_UUID128_INIT(0x00,0x79,0x6c,0x6c,0x6f,0x6a,0x00,0x80,0x00,0x40,x,0x00,0x65,0x73,0x75,0x4d)
 enum { HELLO=1, CREDENTIALS, READY, OPEN, DATA, CANCEL, RESPONSE, ACK, TOKENS, ERROR,
-       SDK_SETTINGS=12, SPEECH_REQUEST=13, SPEECH_DATA=14, SPEECH_STATUS=15 };
+       SDK_SETTINGS=12, SPEECH_REQUEST=13, SPEECH_DATA=14, SPEECH_STATUS=15, CAST_AUDIO=16 };
 static const ble_uuid128_t service_uuid=UUID(0x10), rx_uuid=UUID(0x11), tx_uuid=UUID(0x12);
 static const char *TAG="phone_bridge";
 static uint16_t tx_handle;
@@ -37,6 +38,7 @@ static atomic_int conn=BLE_HS_CONN_HANDLE_NONE;
 static atomic_bool ready, subscribed;
 static atomic_bool speech_capable;
 static atomic_bool speech_follow_capable;
+static atomic_bool cast_audio_capable;
 typedef struct { uint32_t gen; uint16_t len; uint8_t type, data[256]; } speech_message_t;
 static QueueHandle_t speech_messages;
 static atomic_uint generation, waiting_ack;
@@ -135,6 +137,7 @@ static void credentials(void) {
     cJSON_AddBoolToObject(root,"sdk_settings",true);
     cJSON_AddStringToObject(root,"reply_speech","opus-16000-60-v1");
     cJSON_AddStringToObject(root,"speech_follow","source-v1");
+    cJSON_AddStringToObject(root,"cast_audio","mulaw-8000-v1");
     cJSON_AddBoolToObject(root,"sdk_token_configured",identity_sdk_token()!=NULL);
     char vm[MUSE_VM_MAX+1]; muse_settings_hatch_vm(vm);
     cJSON_AddStringToObject(root,"vm_id",vm);
@@ -212,6 +215,10 @@ static void worker(void *arg) {
                             const char *follow=cJSON_GetStringValue(cJSON_GetObjectItem(r,"speech_follow"));
                             atomic_store(&speech_follow_capable,atomic_load(&speech_capable)
                                 && follow && !strcmp(follow,"source-v1") && ble_att_mtu(atomic_load(&conn))>=144);
+                            const char *cast=cJSON_GetStringValue(cJSON_GetObjectItem(r,"cast_audio"));
+                            atomic_store(&cast_audio_capable,cast && !strcmp(cast,"mulaw-8000-v1")
+                                && ble_att_mtu(atomic_load(&conn))>=140);
+                            if (!atomic_load(&cast_audio_capable)) muse_cast_audio_stop();
                             cJSON_Delete(r);
                         }
                         atomic_store(&ready,true); muse_state_poke();
@@ -227,7 +234,7 @@ static void worker(void *arg) {
             if (m.data) { memset(m.data,0,m.len); free(m.data); }
         }
         // GAP never calls user callbacks; request cleanup belongs on this task.
-        if (!atomic_load(&ready)) fail_requests();
+        if (!atomic_load(&ready)) { fail_requests(); muse_cast_audio_stop(); }
         speech_message_t speech;
         if (xQueueReceive(speech_messages,&speech,0)==pdTRUE && speech.gen==atomic_load(&generation)) {
             if (!notify_message(speech.type,0,speech.data,speech.len,3000)) muse_speech_stop();
@@ -251,6 +258,16 @@ static int access(uint16_t handle,uint16_t attr,struct ble_gatt_access_ctxt *ctx
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         if (b[HEADER+8]==5 && !speech_follow_capable) return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
         muse_speech_receive(b+HEADER,n-HEADER);
+        return 0;
+    }
+    /* [kind] + payload. kind 0 = u-law samples (at most 200 per write), kind 1 = stop. */
+    if (type==CAST_AUDIO) {
+        if (!atomic_load(&cast_audio_capable) || flags!=3 || off || n<HEADER+1 || n>HEADER+1+200)
+            return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+        uint8_t kind=b[HEADER];
+        if (kind==0 && n>HEADER+1) muse_cast_audio_receive(b+HEADER+1,n-HEADER-1);
+        else if (kind==1) muse_cast_audio_stop();
+        else return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         return 0;
     }
     if (type!=HELLO && type!=READY && type!=RESPONSE && type!=TOKENS && type!=ERROR && type!=SDK_SETTINGS) return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
@@ -345,6 +362,7 @@ static void audio_worker(void *arg) {
 }
 void phone_bridge_init(void) {
     tx_lock=xSemaphoreCreateMutex(); ack_sem=xSemaphoreCreateBinary(); slots_lock=xSemaphoreCreateMutex();
+    muse_cast_audio_init();
     messages=xQueueCreate(4,sizeof(message_t));
     speech_messages=xQueueCreate(8,sizeof(speech_message_t));
     audio_messages=xQueueCreate(48,sizeof(audio_message_t));
@@ -358,6 +376,7 @@ int phone_bridge_gap_event(struct ble_gap_event *e) {
         case BLE_GAP_EVENT_DISCONNECT:
             atomic_store(&speech_capable,false); muse_speech_stop();
             atomic_store(&speech_follow_capable,false);
+            atomic_store(&cast_audio_capable,false); muse_cast_audio_stop();
             atomic_store(&conn,BLE_HS_CONN_HANDLE_NONE); atomic_store(&ready,false); atomic_store(&subscribed,false);
             atomic_fetch_add(&generation,1); clear_incoming(); xSemaphoreGive(ack_sem); muse_state_poke(); break;
         case BLE_GAP_EVENT_ENC_CHANGE:

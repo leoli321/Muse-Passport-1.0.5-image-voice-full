@@ -186,6 +186,11 @@ private TextView boardVolume;
         smooth.setChecked(getSharedPreferences("passport_ai",0).getBoolean("smooth_tv",true));
         smooth.setOnCheckedChangeListener((v,on)->getSharedPreferences("passport_ai",0).edit().putBoolean("smooth_tv",on).apply());
         panel.addView(smooth);
+        CheckBox sound=new CheckBox(this);
+        sound.setText("声音也投到板子（实验 · 每次投送需系统授权）");
+        sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false));
+        sound.setOnCheckedChangeListener((v,on)->getSharedPreferences("passport_ai",0).edit().putBoolean("cast_sound",on).apply());
+        panel.addView(sound);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机电视 · "+TvLive.NAMES[channel])
                 .setView(panel).setNegativeButton("关闭",null)
                 .setNeutralButton("投送到板子",null).create();
@@ -224,6 +229,39 @@ private TextView boardVolume;
         if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先切换到小智模式");return;}
         live[0]=new LiveCast(video,dialog.getButton(AlertDialog.BUTTON_NEUTRAL));
         live[0].run();
+        if(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false))startCastAudio();
+    }
+    private CastAudio castAudio;
+    private volatile boolean audioPump;
+    /** Phone-captured media audio follows the video cast to the board speaker. */
+    private void startCastAudio(){
+        if(castAudio!=null)return;
+        if(!BridgeService.castAudioSupported){notice("当前固件不支持声音投送，声音继续在手机播放");return;}
+        CastAudio session=new CastAudio(this,this::notice);
+        castAudio=session;
+        session.start();
+        audioPump=true;
+        new Thread(()->{
+            while(audioPump && castAudio==session){
+                byte[] samples=session.pull();
+                if(samples.length>0){
+                    for(int off=0;off<samples.length;off+=200){
+                        int n=Math.min(200,samples.length-off);
+                        byte[] body=new byte[1+n];body[0]=0;
+                        System.arraycopy(samples,off,body,1,n);
+                        if(!BridgeService.sendCastAudio(body))break; // BLE busy: drop this batch, keep latency low
+                    }
+                }
+                try{Thread.sleep(samples.length>0?35:50);}catch(InterruptedException e){break;}
+            }
+        },"CastAudioPump").start();
+    }
+    private void stopCastAudio(){
+        if(castAudio==null)return;
+        audioPump=false;
+        castAudio.close();
+        castAudio=null;
+        BridgeService.sendCastAudio(new byte[]{1});
     }
     /** A single capture/encode is in flight. Replacing the last complete JPEG
      * drops stale frames instead of building latency on slow BLE links. */
@@ -245,6 +283,7 @@ private TextView boardVolume;
             tick.removeCallbacks(this);
             worker.shutdown();
             if(token!=0)BridgeService.stopLive(token);
+            stopCastAudio();
             button.setText("投送到板子");
         }
         void next(boolean ok){
@@ -563,7 +602,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.49",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.50",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -699,7 +738,7 @@ private TextView boardVolume;
             catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
         });
         add(xiaoPanel,clip,6);
-        add(xiaoPanel,text("视频和电视可连续投送，声音在手机播放。请保持播放器开启。旧固件仅逐图显示。",13,MUTED,false),6);
+        add(xiaoPanel,text("视频和电视可连续投送，声音默认在手机播放；在电视投送里勾选「声音也投到板子」可把声音一起送过去（需 1.0.50 固件）。请保持播放器开启。旧固件仅逐图显示。",13,MUTED,false),6);
         cancelPicture.setText("停止投送 · 取消图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
@@ -861,7 +900,9 @@ private TextView boardVolume;
     };
     private void stopScan(){if(scanning && scanner!=null)scanner.stopScan(scanCallback);scanning=false;}
     @Override public void onRequestPermissionsResult(int r,String[] p,int[] results){
-        super.onRequestPermissionsResult(r,p,results);if(r!=1)return;
+        super.onRequestPermissionsResult(r,p,results);
+        if(castAudio!=null && castAudio.onRequestPermissionsResult(r,p,results))return;
+        if(r!=1)return;
         for(int i=0;i<p.length;i++)if(!p[i].equals(Manifest.permission.POST_NOTIFICATIONS) && results[i]!=PackageManager.PERMISSION_GRANTED){Toast.makeText(this,"需要蓝牙权限才能选择和连接 Passport",Toast.LENGTH_LONG).show();return;}
         continueAction(); // Notification refusal does not block the foreground service.
     }
@@ -906,6 +947,7 @@ private TextView boardVolume;
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(castAudio!=null && castAudio.onActivityResult(request,result,data))return;
         if(request==42 && result==RESULT_OK && data!=null && data.getData()!=null){
             android.net.Uri uri=data.getData();
             if(!"content".equals(uri.getScheme()))return;

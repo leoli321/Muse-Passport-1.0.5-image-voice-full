@@ -41,6 +41,8 @@ public final class BridgeService extends Service {
     private Network network;
     private SpeechEngine speech;
     private volatile boolean speechSupported, speechFollowSupported;
+    /** Board firmware advertises "cast_audio":"mulaw-8000-v1" in its credentials. */
+    static volatile boolean castAudioSupported;
     private final BridgeProtocol protocol=new BridgeProtocol();
     private final ArrayDeque<Write> writes=new ArrayDeque<>();
     private final XiaoUpload upload=new XiaoUpload();
@@ -55,6 +57,19 @@ public final class BridgeService extends Service {
     static boolean setBoardVolume(int value){
         BridgeService service=instance;
         return service!=null && service.xiaoVolume(value);
+    }
+    /** Media audio captured on the phone: one u-law batch (or the stop marker) per call. */
+    static boolean sendCastAudio(byte[] body){
+        BridgeService service=instance;
+        return service!=null && service.castAudio(body);
+    }
+    private boolean castAudio(byte[] body){
+        if(!castAudioSupported || !passportLinked || !subscribed || stopping || gatt==null || body==null || body.length==0)return false;
+        long saved=epoch;
+        return handler.post(()->{
+            if(saved!=epoch || !subscribed || gatt==null || !castAudioSupported || writes.size()>96)return;
+            enqueue(BridgeProtocol.CAST_AUDIO,0,body,null,null);
+        });
     }
     /** Direct cast: asks a 1.0.44+ Passport to start a silent turn and pull the queued item. */
     static boolean castXiaoNow(){
@@ -225,6 +240,7 @@ public final class BridgeService extends Service {
                 sdkSettingsSupported=info.optBoolean("sdk_settings",false);
                 speechSupported="opus-16000-60-v1".equals(info.optString("reply_speech")) && mtu>=140;
                 speechFollowSupported=speechSupported && "source-v1".equals(info.optString("speech_follow")) && mtu>=144;
+                castAudioSupported=speechSupported && "mulaw-8000-v1".equals(info.optString("cast_audio"));
                 if (!sdkSettingsPending) sdkSettingsStatus=sdkSettingsSupported
                         ? (sdkTokenConfigured?"SDK token 已设置":"尚未设置 SDK token")
                         : "请升级 Passport 固件以设置 SDK token";
@@ -329,10 +345,11 @@ public final class BridgeService extends Service {
             if (complete!=null) { ok.set(false); complete.countDown(); } return;
         }
         List<byte[]> packets=BridgeProtocol.packets(type,id,sequence++ & 65535,body,mtu);
-        if (type==BridgeProtocol.SPEECH_DATA && packets.size()!=1) {
+        boolean audio=type==BridgeProtocol.SPEECH_DATA || type==BridgeProtocol.CAST_AUDIO;
+        if (audio && packets.size()!=1) {
             if(complete!=null){ok.set(false);complete.countDown();}return;
         }
-        for (int i=0;i<packets.size();i++) writes.addLast(new Write(packets.get(i),i==packets.size()-1?complete:null,ok,type==BridgeProtocol.SPEECH_DATA));
+        for (int i=0;i<packets.size();i++) writes.addLast(new Write(packets.get(i),i==packets.size()-1?complete:null,ok,audio));
         pump();
     }
     private final Runnable writeAgain=() -> { refused=false; pump(); };
@@ -374,7 +391,10 @@ public final class BridgeService extends Service {
         catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
     }
     public byte[] speechReady() {
-        return (speechSupported?(speechFollowSupported?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\"}":"{\"reply_speech\":\"opus-16000-60-v1\"}"):"").getBytes(StandardCharsets.UTF_8);
+        String caps=speechSupported?(speechFollowSupported
+                ?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"mulaw-8000-v1\"}"
+                :"{\"reply_speech\":\"opus-16000-60-v1\",\"cast_audio\":\"mulaw-8000-v1\"}"):"";
+        return caps.getBytes(StandardCharsets.UTF_8);
     }
     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}
     /** Reply picture for the Passport: download, scale and re-encode as JPEG. */
@@ -658,7 +678,7 @@ public final class BridgeService extends Service {
         speech.request(session,text,limit,body->sendMessage(BridgeProtocol.SPEECH_DATA,0,body,connection),follow && speechFollowSupported);
     }
     private void clearConnection() {
-        speechSupported=false; speechFollowSupported=false; speech.stop();
+        speechSupported=false; speechFollowSupported=false; castAudioSupported=false; speech.stop();
         passportLinked=false; xiaoReply="";sentText="";lastPicture=null;incoming=null;
         xiaoState="蓝牙已断开，等待重连"; xiaoSources="";
         epoch++; stopScan(); subscribed=false; rx=null; protocol.reset();
