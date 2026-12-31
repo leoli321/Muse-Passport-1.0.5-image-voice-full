@@ -72,6 +72,32 @@ static volatile float s_monitor_db = -100.0f;
 static volatile bool s_chirp;
 static volatile bool s_loopback;
 static volatile bool s_mp3test;
+static esp_timer_handle_t s_auto_release;
+
+static void auto_release_cb(void *arg)
+{
+    (void)arg;
+    muse_input_event_t ev = { .type = MUSE_PTT_UP, .wake = false };
+    if (s_queue) xQueueSend(s_queue, &ev, 0);
+}
+
+static volatile bool s_auto_busy;
+
+static void auto_turn_task(void *arg)
+{
+    (void)arg;
+    if (muse_speech_busy()) {
+        muse_speech_stop();
+        vTaskDelay(pdMS_TO_TICKS(400));
+    }
+    muse_input_event_t ev = { .type = MUSE_PTT_DOWN, .wake = false };
+    if (xQueueSend(s_queue, &ev, 0) == pdTRUE && s_auto_release) {
+        esp_timer_stop(s_auto_release);
+        esp_timer_start_once(s_auto_release, 650000);
+    }
+    s_auto_busy = false;
+    vTaskDelete(NULL);
+}
 
 /*
  * Pre-roll: while idle the mic keeps running into this ring, so a recording
@@ -926,6 +952,11 @@ static void voice_task(void *arg)
 esp_err_t muse_voice_start(QueueHandle_t queue)
 {
     s_queue = queue;
+    const esp_timer_create_args_t timer_args = {
+        .callback = auto_release_cb,
+        .name = "voice_auto_up",
+    };
+    if (!s_auto_release) esp_timer_create(&timer_args, &s_auto_release);
     s_pre = heap_caps_malloc(PRE_CHUNKS * sizeof(pre_chunk_t), MUSE_BIG_CAPS);
     if (!s_pre || muse_audio_init(muse_settings_volume(), muse_settings_mic_gain()) != ESP_OK) {
         muse_state_set_mode(MUSE_MODE_ERROR);
@@ -967,6 +998,21 @@ void muse_voice_request_mp3test(void)
 {
     s_mp3test = true;
     muse_state_nudge();
+}
+
+bool muse_voice_request_auto_turn(void)
+{
+#if CONFIG_MUSE_PHONE_BRIDGE
+    if (!s_queue || muse_state_asleep() || s_auto_busy) return false;
+    s_auto_busy = true;
+    if (xTaskCreate(auto_turn_task, "voice_auto", 3072, NULL, 5, NULL) != pdPASS) {
+        s_auto_busy = false;
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool muse_voice_resting(void)

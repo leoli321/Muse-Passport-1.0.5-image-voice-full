@@ -83,7 +83,8 @@ private TextView boardVolume;
         clipVersion++;
         BridgeService.nextPicture.set(null);BridgeService.nextClip.set(null);
         BridgeService.nextTrack.set(data);
-        notice("已准备好。按住板子 OK 一秒再松开，短按停止播放。");
+        boolean sent=BridgeService.castXiaoNow();
+        notice(sent?"已直接投送到板子，无需再按板子按键。":"已准备好；请先连接板子，新版会自动投送。");
     }
     private String queuedLabel(String id){
         if(id.startsWith("study:"))return "学习卡片";
@@ -114,25 +115,112 @@ private TextView boardVolume;
     }
     private void radioDialog(){
         LinearLayout box=group();
-        TextView status=text("选择电台后，可在手机播放或发送到板子",15,INK,true);add(box,status,8);
+        TextView status=text("选择电台后，可手机直播或直接投送到板子收听",15,INK,true);add(box,status,8);
         RadioGroup stations=new RadioGroup(this);
         SharedPreferences prefs=getSharedPreferences("passport_radio",0);
         for(String name:XiaoRadio.NAMES){
-            RadioButton b=new RadioButton(this);b.setId(View.generateViewId());b.setText(name);b.setTextColor(INK);b.setMinHeight(dp(50));stations.addView(b);
+            RadioButton b=new RadioButton(this);b.setId(View.generateViewId());b.setText(name);b.setTextColor(INK);b.setMinHeight(dp(44));stations.addView(b);
         }
-        int[] selected={Math.max(0,Math.min(1,prefs.getInt("station",0)))};
+        int[] selected={Math.max(0,Math.min(XiaoRadio.COUNT-1,prefs.getInt("station",0)))};
         stations.check(stations.getChildAt(selected[0]).getId());
         stations.setOnCheckedChangeListener((g,id)->{
             selected[0]=g.indexOfChild(g.findViewById(id));prefs.edit().putInt("station",selected[0]).apply();
             if(player!=null && phoneStatus.getText().toString().startsWith("手机直播"))playRadio(selected[0],status);
             else status.setText("已选 · "+XiaoRadio.NAMES[selected[0]]);
         });add(box,stations,6);
-        Button listen=button("手机播放",true);listen.setOnClickListener(v->playRadio(selected[0],status));add(box,listen,8);
-        Button stop=button("停止手机播放",false);stop.setOnClickListener(v->{stopPhone("已停止");status.setText("手机播放已停止");});add(box,stop,6);
-        Button board=button("准备在板子收听",false);
-        board.setOnClickListener(v->{stopPhone("已停止");queueFeature("radio:"+selected[0]);status.setText("已排队 · "+XiaoRadio.NAMES[selected[0]]+"，按住 OK 一秒再松开");});add(box,board,8);
-        add(box,text("网络直播会使用流量。手机播放时用音量键调节。板子开启回复朗读后可收听，短按 OK 停止。也可以说“打开收音机”或“播放经济之声”。",14,MUTED,false),10);
-        sheet("网络广播",box);
+        Button listen=button("手机直播",true);listen.setOnClickListener(v->playRadio(selected[0],status));add(box,listen,8);
+        Button stop=button("停止手机直播",false);stop.setOnClickListener(v->{stopPhone("已停止");status.setText("手机直播已停止");});add(box,stop,6);
+        Button board=button("投送到板子收听",false);
+        board.setOnClickListener(v->{stopPhone("已停止");queueFeature("radio:"+selected[0]);status.setText("已投送 · "+XiaoRadio.SHORT[selected[0]]);});add(box,board,8);
+        add(box,text("新闻、财经、音乐广播都在这里。语音可直接说“播放广播”“播放音乐广播”“换台”。手机直播使用流量；投送板子后短按 OK 停止。",14,MUTED,false),10);
+        sheet("网络直播 · 广播",box);
+    }
+    private void tvMenu(){
+        int[] cctv=TvLive.ofGroup(TvLive.CCTV),sat=TvLive.ofGroup(TvLive.SATELLITE);
+        String[] groups={
+            "央视频道（"+cctv.length+"）",
+            "卫视频道与卡通（"+sat.length+"）"};
+        new AlertDialog.Builder(this).setTitle("电视直播 · 选择分组").setItems(groups,(d,g)->{
+            int[] ids=g==0?cctv:sat;
+            String[] labels=new String[ids.length];
+            for(int i=0;i<ids.length;i++)labels[i]=TvLive.NAMES[ids[i]];
+            new AlertDialog.Builder(this).setTitle(g==0?"电视直播 · 央视":"电视直播 · 卫视与卡通")
+                    .setItems(labels,(dd,i)->tvDialog(ids[i])).setNegativeButton("返回",null).show();
+        }).setNegativeButton("关闭",null).show();
+    }
+    private final class TvSource implements Runnable {
+        final int channel;final VideoView video;final AlertDialog dialog;int index;
+        TvSource(int channel,VideoView video,AlertDialog dialog){this.channel=channel;this.video=video;this.dialog=dialog;}
+        void start(){
+            Map<String,String> headers=new HashMap<>();
+            headers.put("User-Agent",TvLive.NEEDS_UA[channel]?TvLive.UA:"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36");
+            dialog.setTitle("手机电视 · "+TvLive.NAMES[channel]+(index>0?" · 备用源":""));
+            try{video.setVideoURI(android.net.Uri.parse(TvLive.URLS[channel][index]),headers);}
+            catch(Exception e){next();return;}
+            tick.removeCallbacks(this);
+            tick.postDelayed(this,12000);
+        }
+        void next(){
+            tick.removeCallbacks(this);
+            if(++index<TvLive.URLS[channel].length)start();
+            else if(dialog.isShowing()){dialog.dismiss();notice("该频道暂时无法播放，请换一个频道");}
+        }
+        @Override public void run(){if(dialog.isShowing()&&!video.isPlaying())next();}
+    }
+    private void tvDialog(int channel){
+        stopPhone("电视直播");
+        VideoView video=new VideoView(this);
+        FrameLayout frame=new FrameLayout(this);
+        frame.setBackgroundColor(Color.BLACK);
+        frame.setMinimumHeight(dp(220));
+        frame.addView(video,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
+        MediaController controls=new MediaController(this);
+        video.setMediaController(controls);
+        controls.setAnchorView(video);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机电视 · "+TvLive.NAMES[channel])
+                .setView(frame).setNegativeButton("关闭",null)
+                .setNeutralButton("投送电视画面到板子",null).create();
+        TvSource source=new TvSource(channel,video,dialog);
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
+            Button b=dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            if(!video.isPlaying()){notice("请等电视画面开始播放后再投送");return;}
+            b.setEnabled(false);b.setText("正在抓取电视画面…");
+            captureTvFrames(video,new byte[12][],0,b);
+        }));
+        dialog.setOnDismissListener(d->{tick.removeCallbacks(source);controls.hide();video.stopPlayback();});
+        dialog.show();
+        video.setOnPreparedListener(mp->{tick.removeCallbacks(source);if(dialog.isShowing())mp.start();});
+        video.setOnErrorListener((mp,what,extra)->{if(dialog.isShowing())source.next();return true;});
+        source.start();
+    }
+    private void captureTvFrames(VideoView video,byte[][] frames,int at,Button button){
+        if(!button.isAttachedToWindow())return;
+        if(at>=frames.length||frames[at]!=null){
+            boolean ready=frames[0]!=null;
+            button.setEnabled(true);button.setText("投送电视画面到板子");
+            if(!ready){notice("没有抓到电视画面，请稍后再试");return;}
+            clipVersion++;
+            BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
+            BridgeService.nextClip.set(frames);BridgeService.lastPicture=frames[0];
+            boolean sent=BridgeService.castXiaoNow();
+            notice(sent?"已投送电视画面，板子会自动逐帧显示。":"已生成电视画面；请连接板子后重试。");
+            return;
+        }
+        int w=video.getWidth(),h=video.getHeight();
+        if(w<=0||h<=0){button.setEnabled(true);button.setText("投送电视画面到板子");notice("电视画面尚未准备好");return;}
+        android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888);
+        android.view.PixelCopy.request(video,bmp,result->{
+            if(result!=android.view.PixelCopy.SUCCESS){bmp.recycle();runOnUiThread(()->{button.setEnabled(true);button.setText("投送电视画面到板子");notice("抓取电视画面失败");});return;}
+            new Thread(()->{
+                byte[] jpg=ReplyImage.fromBitmap(bmp);bmp.recycle();
+                runOnUiThread(()->{
+                    if(!button.isAttachedToWindow())return;
+                    if(jpg==null){button.setEnabled(true);button.setText("投送电视画面到板子");notice("电视画面编码失败");return;}
+                    frames[at]=jpg;
+                    tick.postDelayed(()->captureTvFrames(video,frames,at+1,button),240);
+                });
+            }).start();
+        },new Handler(Looper.getMainLooper()));
     }
     private void changeBoardVolume(){
         LinearLayout box=group();TextView val=text("目标音量 30%",17,INK,true);add(box,val,12);
@@ -196,7 +284,7 @@ private TextView boardVolume;
         String[] facts={"鱼鳃通过水流进行气体交换，吸收水里的溶解氧。","鱼通过身体和尾部摆动前进，鱼鳍帮助转向和平衡。","水草在有光时可以进行光合作用，昼夜都会进行呼吸作用。","离观察者越远的鱼看起来越小，这是透视效果。"};
         int[] page={0};TextView fact=text(facts[0],16,INK,true);add(box,fact,12);
         Button more=button("换一条小知识",false);more.setOnClickListener(v->fact.setText(facts[++page[0]%facts.length]));add(box,more,6);
-        Button send=button("准备鱼缸预览 · 10 帧",true);
+        Button send=button("直接投送鱼缸预览 · 10 帧",true);
         send.setOnClickListener(v->{
             int version=++clipVersion;send.setEnabled(false);
             new Thread(()->{
@@ -208,7 +296,8 @@ private TextView boardVolume;
                     if(version!=clipVersion||!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))return;
                     BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
                     BridgeService.nextClip.set(frames);BridgeService.lastPicture=frames[0];
-                    notice("请按住板子 OK 一秒再松开。旧固件只显示首帧。");
+                    boolean sent=BridgeService.castXiaoNow();
+                    notice(sent?"已直接投送鱼缸预览，板子会自动逐帧显示。":"已生成预览；请先连接板子，新版会自动投送。");
                 });
             },"ReefPreview").start();
         });add(box,send,8);
@@ -226,7 +315,7 @@ private TextView boardVolume;
             photoBox.setVisibility(bitmap==null?View.GONE:View.VISIBLE);
         }
         String id=BridgeService.nextTrack.get();
-        String msg=id==null?SpeechEngine.status:"已排队 · "+queuedLabel(id)+"，按住板子 OK 一秒再松开";
+        String msg=id==null?SpeechEngine.status:"已准备 · "+queuedLabel(id);
         boardStatus.setText("板子 · "+(msg.isEmpty()?"等待播放":msg));
         sendTrack.setEnabled(xiao && !chosen.isEmpty());
         preview.setEnabled(!chosen.isEmpty());
@@ -315,7 +404,7 @@ private TextView boardVolume;
         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
         boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
         xiaoStateText.setText((BridgeService.nextPicture.get()!=null || BridgeService.nextClip.get()!=null) && xiao
-                ? "图片已准备，按住板子 OK 一秒再松开" : BridgeService.xiaoState);
+                ? "图片已准备，投送后板子会自动显示" : BridgeService.xiaoState);
         xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
         reloadXiao.setEnabled(BridgeService.passportLinked);
         refreshMedia(xiao);
@@ -405,7 +494,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.43",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.45",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -464,8 +553,10 @@ private TextView boardVolume;
         studyButton.setOnClickListener(v->studyMenu());add(xiaoPanel,studyButton,8);
         Button fish=button("3D 鱼缸 · 浅海观察",false);
         fish.setOnClickListener(v->aquarium());add(xiaoPanel,fish,6);
-        Button radio=button("网络广播 · 选台收听",false);
+        Button radio=button("网络直播 · 广播 / 电视",false);
         radio.setOnClickListener(v->radioDialog());add(xiaoPanel,radio,6);
+        Button tv=button("电视直播 · 央视与卫视（53 频道）",false);
+        tv.setOnClickListener(v->tvMenu());add(xiaoPanel,tv,6);
         Button speaker=button("设置板子音量",false);
         speaker.setOnClickListener(v->changeBoardVolume());add(xiaoPanel,speaker,6);
         boardVolume=text(BridgeService.volumeInfo,13,MUTED,false);add(xiaoPanel,boardVolume,5);
@@ -474,14 +565,15 @@ private TextView boardVolume;
         Button list=button("查看曲目并选歌",false);list.setOnClickListener(v->chooseTrack());add(xiaoPanel,list,6);
         preview=button("手机试听",true);preview.setOnClickListener(v->playPhone());add(xiaoPanel,preview,6);
         Button stop=button("停止手机播放",false);stop.setOnClickListener(v->stopPhone("已停止"));add(inbox,stop,6);
-        sendTrack=button("准备在板子播放",false);
+        sendTrack=button("直接投送板子播放",false);
         sendTrack.setOnClickListener(v->{clipVersion++;
             if(chosen.isEmpty())return;
             stopPhone("已停止");
             BridgeService.nextPicture.set(null);
             BridgeService.nextClip.set(null);
             BridgeService.nextTrack.set(chosen);
-            boardStatus.setText("已准备，按住板子 OK 一秒再松开");
+            boolean sent=BridgeService.castXiaoNow();
+            boardStatus.setText(sent?"已直接投送，无需按板子按键":"已准备，连接板子后自动投送");
         });add(xiaoPanel,sendTrack,6);
         Button cancelSong=button("取消待发曲目、广播或学习卡",false);
         cancelSong.setOnClickListener(v->BridgeService.nextTrack.set(null));add(xiaoPanel,cancelSong,6);
@@ -515,7 +607,7 @@ private TextView boardVolume;
                 .edit().putBoolean("musePictures",on).apply());
         add(xiaoPanel,musePictures,6);
         add(xiaoPanel,text("只转发明确的图片请求，需 Muse 在线。下一轮仍由小智回答。手机选图和测试图不会转发。",13,MUTED,false),5);
-        add(xiaoPanel,text("默认开启。说“找一张熊猫图片”，手机会把图片关键词发给必应。也可选本地照片或测试图，连接后按住板子 OK 一秒再松开。该次录音和照片不上传。请等朗读结束再看图。",13,MUTED,false),6);
+        add(xiaoPanel,text("默认开启。说“找一张熊猫图片”，手机会把图片关键词发给必应并自动显示。也可选本地照片或测试图，点选后直接投送板子，无需再按板子按键。该次录音和照片不上传。",13,MUTED,false),6);
         Button test=button("准备测试图",false);
         test.setOnClickListener(v->queuePicture(ReplyImage.testCard()));
         add(xiaoPanel,test,8);
@@ -538,7 +630,7 @@ private TextView boardVolume;
             catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
         });
         add(xiaoPanel,clip,6);
-        add(xiaoPanel,text("截取前 6 秒，最多 12 帧，无声。旧固件显示首帧，新固件逐帧显示。按住板子 OK 一秒后松开。",13,MUTED,false),6);
+        add(xiaoPanel,text("截取前 6 秒，最多 12 帧，无声。选择后自动投送板子，新固件逐帧显示，旧固件显示首帧。",13,MUTED,false),6);
         cancelPicture.setText("取消待发图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
@@ -708,7 +800,8 @@ private TextView boardVolume;
         clipVersion++;
         if(jpeg!=null){BridgeService.nextClip.set(null);BridgeService.nextTrack.set(null);BridgeService.lastPicture=jpeg;}
         BridgeService.nextPicture.set(jpeg);
-        Toast.makeText(this,jpeg==null?"图片读取失败，请选择 8 MB 以内的图片":"已准备好，请在小智模式按住 OK 一秒再松开",Toast.LENGTH_LONG).show();
+        boolean sent=jpeg==null?false:BridgeService.castXiaoNow();
+        Toast.makeText(this,jpeg==null?"图片读取失败，请选择 8 MB 以内的图片":(sent?"已直接投送图片，板子会自动显示":"已准备好，连接板子后自动投送"),Toast.LENGTH_LONG).show();
     }
     private boolean clipReading;
     private void videoDialog(android.net.Uri uri){
@@ -762,7 +855,8 @@ private TextView boardVolume;
                         BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
                         BridgeService.nextClip.set(clip);BridgeService.lastPicture=clip[0];
                     }
-                    Toast.makeText(this,clip==null?"视频读取失败":"已准备 "+clip.length+" 帧，请按住板子 OK 一秒",Toast.LENGTH_LONG).show();
+                    boolean sent=clip!=null && BridgeService.castXiaoNow();
+                    Toast.makeText(this,clip==null?"视频读取失败":(sent?"已直接投送 "+clip.length+" 帧，板子会自动显示":"已准备 "+clip.length+" 帧，连接板子后自动投送"),Toast.LENGTH_LONG).show();
                 });
             },"ClipFrames").start();
     }
@@ -794,3 +888,5 @@ private TextView boardVolume;
     @Override public void onDestroy(){stopPhone("已停止");super.onDestroy();}
     @Override public void onPause(){tick.removeCallbacks(refresh);if(picker!=null)picker.dismiss();stopScan();super.onPause();}
 }
+
+

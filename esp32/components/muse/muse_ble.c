@@ -163,6 +163,8 @@ static void run_command(char *cmd)
         muse_voice_request_loopback();
     } else if (!strcmp(cmd, "volume") && parse_int(v, 0, 100, &n)) {
         muse_settings_set_volume(n);
+    } else if (!strcmp(cmd, "cast") && parse_int(v, 0, 1, &n)) {
+        if (n && !muse_voice_request_auto_turn()) res = "error: voice busy";
     } else if (!strcmp(cmd, "speaker") && parse_int(v, 0, 1, &n)) {
         muse_settings_set_speaker_on(n);
     } else if (!strcmp(cmd, "mic_gain") && parse_int(v, 0, MUSE_MIC_GAIN_MAX, &n)) {

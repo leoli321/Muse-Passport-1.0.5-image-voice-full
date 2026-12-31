@@ -31,11 +31,99 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.43"
+DEFAULT_CLIENT_VERSION = "1.0.45"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
+
+
+def _station_of(text):
+    if "经典音乐" in text or "经典广播" in text:
+        return 3
+    if "音乐之声" in text or "音乐广播" in text:
+        return 2
+    if "经济之声" in text or "财经广播" in text:
+        return 1
+    if "中国之声" in text or "新闻广播" in text:
+        return 0
+    return 0
+
+
+TV_NAMES = ("CCTV-1 综合", "CCTV-2 财经", "CCTV-3 综艺", "CCTV-4 中文国际", "CCTV-5 体育", "CCTV-5+ 体育赛事", "CCTV-6 电影", "CCTV-7 国防军事", "CCTV-8 电视剧", "CCTV-9 纪录", "CCTV-10 科教", "CCTV-11 戏曲", "CCTV-12 社会与法", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-15 音乐", "CCTV-16 奥林匹克", "CCTV-17 农业农村", "北京卫视", "湖南卫视", "浙江卫视", "东方卫视", "江苏卫视", "安徽卫视", "山东卫视", "湖北卫视", "广东卫视", "深圳卫视", "四川卫视", "河南卫视", "江西卫视", "天津卫视", "重庆卫视", "东南卫视", "黑龙江卫视", "辽宁卫视", "吉林卫视", "河北卫视", "山西卫视", "陕西卫视", "甘肃卫视", "贵州卫视", "云南卫视", "广西卫视", "海南卫视", "宁夏卫视", "青海卫视", "新疆卫视", "西藏卫视", "内蒙古卫视", "兵团卫视", "延边卫视", "金鹰卡通")
+
+_TV_SATELLITE = ("北京","湖南","浙江","东方","江苏","安徽","山东","湖北","广东","深圳","四川","河南","江西","天津","重庆","东南","黑龙江","辽宁","吉林","河北","山西","陕西","甘肃","贵州","云南","广西","海南","宁夏","青海","新疆","西藏","内蒙古","兵团","延边")
+_TV_CN = ("一","二","三","四","五","六","七","八","九","十","十一","十二","十三","十四","十五","十六","十七")
+
+
+def _tv_number(number, plus=False):
+    prefix = "CCTV-%d" % number
+    for i, name in enumerate(TV_NAMES):
+        if not name.startswith("CCTV-"):
+            continue
+        rest = name[5:]
+        if plus:
+            if rest.startswith("%d+" % number):
+                return i
+        else:
+            digits = ""
+            for ch_ in rest:
+                if ch_.isdigit():
+                    digits += ch_
+                else:
+                    break
+            if digits and int(digits) == number:
+                return i
+    return -1
+
+
+def _tv_channel(text):
+    t = (text or "").upper().replace(" ", "").replace("　", "")
+    if "5+" in t or "五加" in t or "体育赛事" in t:
+        i = _tv_number(5, True)
+        if i >= 0:
+            return i
+    m = re.search(r"CCTV[-_]?(\d{1,2})", t)
+    if m:
+        n = int(m.group(1))
+        if 1 <= n <= 17:
+            i = _tv_number(n)
+            if i >= 0:
+                return i
+    if "CGTN" in t or "中国国际电视台" in t:
+        return -1
+    for n in _TV_SATELLITE:
+        if n + "卫视" in t or n + "台" in t:
+            name = n + "卫视"
+            if name in TV_NAMES:
+                return TV_NAMES.index(name)
+    if "金鹰卡通" in t or "卡通" in t:
+        return TV_NAMES.index("金鹰卡通")
+    for i in reversed(range(len(_TV_CN))):
+        cn = _TV_CN[i]
+        if cn + "套" in t or "中央" + cn + "台" in t:
+            return _tv_number(i + 1)
+    for words, number in (("新闻频道", 13), ("中文国际", 4), ("综合频道", 1), ("农业农村", 17), ("奥林匹克", 16),
+                          ("国防军事", 7), ("社会与法", 12), ("戏曲", 11), ("少儿", 14), ("音乐频道", 15),
+                          ("电影频道", 6), ("纪录", 9), ("科教", 10), ("电视剧频道", 8), ("体育", 5), ("财经", 2)):
+        if words in t:
+            return _tv_number(number)
+    if "央视" in t or "CCTV" in t or "电视" in t:
+        return 0
+    return -1
+
+
+def _tv_request(text):
+    """Returns the channel index when the sentence is a TV channel request."""
+    t = re.sub(r"\s+", "", (text or "").upper()).strip("，。！？!?、")
+    t = re.sub(r"^(?:小智|你好小智)[，,、]?", "", t)
+    rest = re.sub(
+        r"^(?:请|帮我|给我|我要|我想|想)?(?:播放|打开|收看|看|放|切到|切换到|换到|换台到|来|调出|调)?(?:一下|下)?",
+        "", t)
+    rest = re.sub(r"(?:吧|啊|呀)+$", "", rest)
+    if not rest or len(rest) > 12:
+        return -1
+    return _tv_channel(rest)
 
 
 class XiaoError(Exception):
@@ -179,6 +267,7 @@ class XiaoClient:
         self.histories = {}
         self.reply_texts = {}
         self.last_error = ""
+        self.radio_station = 0
 
     # ---- Java callback helpers -------------------------------------------
     def available(self):
@@ -703,11 +792,33 @@ class XiaoClient:
                             self.callbacks.sentText(transcript, self.connection_epoch)
                         if turn and event.get("final") is not False:
                             self._heard(turn, transcript)
-                            station = self._radio_index(transcript)
+                            station = self._radio_index(transcript, self.radio_station)
                             if station is not None:
                                 turn["radio"] = station
                                 self._drop_current()
                                 return transcript, ""
+                            card_cmd = re.fullmatch(
+                                r"(?:小智[，, ]*)?(?:播放|打开|看看|看|来|换|继续|听)?(?:一下)?(?:学习卡|学习卡片)(?:下一张|下一条|下一题)?|(?:小智[，, ]*)?(?:下一张|下一条|下一题)(?:学习卡|学习卡片)",
+                                transcript.strip(" ，。！？!?"))
+                            if card_cmd and hasattr(self.callbacks, "xiaoStudyNext"):
+                                text = str(self.callbacks.xiaoStudyNext() or "")
+                                if text.startswith("study:") and 6 < len(text) <= 600:
+                                    turn["study"] = text[6:]
+                                    self._drop_current()
+                                    return transcript, ""
+                            channel = _tv_request(transcript)
+                            if channel >= 0 and hasattr(self.callbacks, "xiaoTvFrame"):
+                                self.status("正在获取电视画面…")
+                                try:
+                                    jpeg = await asyncio.wait_for(asyncio.to_thread(
+                                        self.callbacks.xiaoTvFrame, channel), 16)
+                                except Exception:
+                                    jpeg = None
+                                if jpeg and self.current_turn is turn:
+                                    turn["local_jpeg"] = bytes(jpeg)
+                                    turn["local_title"] = "电视直播 · " + TV_NAMES[channel]
+                                    self._drop_current()
+                                    return transcript, "电视直播画面"
                             volume = re.fullmatch(r"(?:请)?(?:把)?(?:板子)?音量(?:调到|设为|调成|设置为)?(?:百分之)?(100|[0-9]{1,2})[%％]?", transcript.strip(" ，。！？!?"))
                             if volume and hasattr(self.callbacks, "xiaoVolume"):
                                 ok = self.callbacks.xiaoVolume(int(volume[1]))
@@ -817,7 +928,7 @@ class XiaoClient:
                 turn["local_jpeg"] = turn["clip"][0]
         if not turn.get("local_jpeg") and hasattr(self.callbacks, "takeXiaoTrack"):
             track = self.callbacks.takeXiaoTrack()
-            if track and re.fullmatch(r"radio:[01]", str(track)):
+            if track and re.fullmatch(r"radio:[0-3]", str(track)):
                 turn["radio"] = int(str(track)[-1])
             elif track and str(track).startswith("study:") and 6 < len(str(track)) <= 600:
                 turn["study"] = str(track)[6:]
@@ -892,7 +1003,45 @@ class XiaoClient:
 
     @staticmethod
     def _no_music(transcript):
-        return "没有收到可播放的音频。请在手机伴侣选择本地音乐后再点歌。"
+        return "没有收到可播放的音频，也没有搜到在线音乐。可以换一首歌名再试，或在手机选择本地音乐。"
+
+    async def _online_music(self, query):
+        """Find a public playable track: NetEase public search, then iTunes preview."""
+        term = (query or "").strip()
+        if not term:
+            picks = ("陈奕迅 十年", "邓紫棋 泡沫", "周杰伦 晴天", "林俊杰 江南", "王菲 红豆", "毛不易 消愁")
+            term = picks[time.time_ns() % len(picks)]
+        headers = compact({"User-Agent": SEARCH_UA, "Accept": "application/json", "Referer": "https://music.163.com/"})
+        try:
+            url = "https://music.163.com/api/search/get/web?s=" + quote_plus(term) + "&type=1&limit=5&offset=0"
+            response = json.loads(await asyncio.to_thread(self.network.http, "GET", url, headers, ""))
+            if response.get("status") == 200:
+                data = json.loads(response.get("body") or "{}")
+                for song in ((data.get("result") or {}).get("songs") or [])[:5]:
+                    sid = song.get("id")
+                    name = str(song.get("name") or "").strip()
+                    if not sid or not name:
+                        continue
+                    artists = "、".join(str(a.get("name") or "") for a in (song.get("artists") or [])[:2] if a.get("name"))
+                    return ("https://music.163.com/song/media/outer/url?id=%s.mp3" % sid, name, artists or "网易云音乐")
+        except Exception:
+            pass
+        try:
+            url = ("https://itunes.apple.com/search?term=" + quote_plus(term)
+                   + "&media=music&entity=song&limit=8&country=us")
+            response = json.loads(await asyncio.to_thread(self.network.http, "GET", url,
+                                                             {"User-Agent": SEARCH_UA, "Accept": "application/json"}, ""))
+            if response.get("status") == 200:
+                data = json.loads(response.get("body") or "{}")
+                for row in data.get("results") or []:
+                    link = str(row.get("previewUrl") or "")
+                    name = str(row.get("trackName") or "").strip()
+                    artist = str(row.get("artistName") or "").strip()
+                    if link.startswith("https://") and ".itunes.apple.com/" in link and name:
+                        return (link, name, artist)
+        except Exception:
+            pass
+        return None
 
     def _track(self, transcript):
         query = self._music_query(transcript)
@@ -924,39 +1073,65 @@ class XiaoClient:
 
     async def _picture_search(self, query):
         headers = compact({"User-Agent": SEARCH_UA, "Accept": "text/html", "Accept-Language": "zh-CN"})
-        url = "https://www.bing.com/images/search?adlt=strict&count=8&q=" + quote_plus(query)
-        response = json.loads(await asyncio.to_thread(self.network.http, "GET", url, headers, ""))
-        if response.get("status") != 200:
-            return None
-        async def fetch(link):
+        pages = []
+        for site in ("https://www.bing.com/images/search?adlt=strict&count=16&mkt=zh-CN&q=",
+                     "https://cn.bing.com/images/search?adlt=strict&count=16&q="):
             try:
-                jpeg = await asyncio.to_thread(getattr(self.callbacks, "xiaoBingImage", self.callbacks.xiaoImage), link)
+                response = json.loads(await asyncio.to_thread(self.network.http, "GET",
+                                                              site + quote_plus(query), headers, ""))
+            except Exception:
+                continue
+            if response.get("status") == 200 and response.get("body"):
+                pages.append(response.get("body"))
+                if list(xiao_media.thumbnails(response.get("body"), 1)):
+                    break
+        async def fetch(thumb, link):
+            try:
+                if thumb:
+                    jpeg = await asyncio.to_thread(getattr(self.callbacks, "xiaoBingImage", self.callbacks.xiaoImage), link)
+                else:
+                    jpeg = await asyncio.to_thread(self.callbacks.xiaoImage, link)
                 if jpeg:
                     return bytes(jpeg)
             except Exception:
                 return None
-        tasks = [asyncio.create_task(fetch(url)) for url in xiao_media.thumbnails(response.get("body") or "")]
-        try:
-            for completed in asyncio.as_completed(tasks):
-                jpeg = await completed
-                if jpeg:
-                    return jpeg
-        finally:
-            for task in tasks:
-                task.cancel()
+        for page in pages:
+            links = [(True, u) for u in xiao_media.thumbnails(page, 5)]
+            if not links:
+                links = [(False, u) for u in xiao_media.originals(page, 4)]
+            tasks = [asyncio.create_task(fetch(thumb, url)) for thumb, url in links]
+            try:
+                for completed in asyncio.as_completed(tasks):
+                    jpeg = await completed
+                    if jpeg:
+                        return jpeg
+            finally:
+                for task in tasks:
+                    task.cancel()
         return None
 
     def _publish_radio(self, turn, transcript, index):
-        turn["media"] = {"audio": "radio:" + str(index)}
-        self._publish(turn, transcript, "网络广播 · " + ("中国之声", "经济之声")[index])
+        self.radio_station = 0 if index not in range(4) else index
+        turn["media"] = {"audio": "radio:" + str(self.radio_station)}
+        labels = ("新闻广播 · 中国之声", "财经广播 · 经济之声", "音乐广播 · 音乐之声", "经典音乐广播")
+        self._publish(turn, transcript, "网络广播 · " + labels[self.radio_station])
         note = turn["note_id"]
         self.reply_texts[note] = self.reply_texts[note+"-r"] = "电台暂时无法播放，请稍后重试。"
 
     @staticmethod
-    def _radio_index(text):
+    def _radio_index(text, current=None):
         text = re.sub(r"^(?:小智[，, ]*)?(?:请)?(?:帮我|给我)?", "", text.strip(" ，。！？!?"))
-        if re.fullmatch(r"(?:播放|收听|打开|听|我想听|切到|换到|放)(?:一下)?(?:网络)?(?:(?:收音机|广播|电台)(?:[，,、 ]*(?:中国之声|经济之声))?|(?:中国之声|经济之声)(?:广播|电台)?)(?:吧|一下)?", text):
-            return int("经济之声" in text)
+        if re.fullmatch(r"(?:换|切|换一下|切一下|切换|换一个|换个|下一|下个)?(?:台|频道|电台|广播)", text):
+            cur = 0 if current not in (0, 1, 2, 3) else current
+            return (cur + 1) % 4
+        words = r"(?:播放|收听|打开|听|我想听|切到|换到|放|来点|来个|来段|来一段|开启)"
+        tail = r"(?:吧|一下)?"
+        stations = r"(?:中国之声|新闻广播|经济之声|财经广播|音乐之声|音乐广播|经典音乐广播|经典音乐)"
+        radio = r"(?:网络)?(?:收音机|广播|电台)"
+        if re.fullmatch(words + r"(?:一下)?" + radio + r"(?:[，,、 ]*" + stations + r")?" + tail, text):
+            return _station_of(text)
+        if re.fullmatch(words + r"(?:一下)?(?:网络)?" + stations + r"(?:广播|电台|收音机)?" + tail, text):
+            return _station_of(text)
         return None
 
     def _publish_track(self, turn, transcript, token):
@@ -983,7 +1158,7 @@ class XiaoClient:
             return
         if turn.get("local_jpeg"):
             turn["payload"] = b""
-            self._publish(turn, "", "手机视频预览" if turn.get("clip") else "手机图片")
+            self._publish(turn, "", turn.get("local_title") or ("手机视频预览" if turn.get("clip") else "手机图片"))
             return
         if "study" in turn or "radio" in turn:
             turn["payload"] = b""
@@ -1036,8 +1211,36 @@ class XiaoClient:
             self._publish_track(turn, transcript, media["audio"][12:])
             return
         reply = xiao_media.parse(reply, media)
-        if self._music_query(transcript) is not None:
-            reply = "收到音乐音频。" if media.get("audio") else self._no_music(transcript)
+        music_query = self._music_query(transcript)
+        if music_query is not None:
+            if media.get("audio"):
+                reply = "收到音乐音频。"
+            else:
+                self.status("正在搜索在线音乐…")
+                online = None
+                try:
+                    online = await asyncio.wait_for(self._online_music(music_query), 8)
+                except Exception:
+                    online = None
+                if online and self.current_turn is turn:
+                    media["audio"] = online[0]
+                    reply = "正在播放 " + ((online[2] + "的") if online[2] else "") + online[1]
+                elif self.current_turn is turn:
+                    reply = self._no_music(transcript)
+        if not turn.get("local_jpeg") and hasattr(self.callbacks, "xiaoVideoClip"):
+            video = re.search(r"https://[^\s<>\]()]+\.(?:mp4|webm|m4v)(?:\?[^\s<>\]()]*)?", reply, re.I)
+            if video:
+                self.status("正在准备视频预览…")
+                try:
+                    frames = await asyncio.wait_for(asyncio.to_thread(
+                        self.callbacks.xiaoVideoClip, video.group(0)), 20)
+                    clip = [bytes(frame) for frame in (frames or [])][:12]
+                    if clip and self.current_turn is turn:
+                        turn["clip"] = clip
+                        turn["local_jpeg"] = clip[0]
+                        reply = "视频预览"
+                except Exception:
+                    pass
         query = xiao_media.picture_query(transcript)
         if turn.get("prefetch") and not turn["prefetch"].done():
             await turn["prefetch"]
@@ -1048,7 +1251,7 @@ class XiaoClient:
             if self.current_turn is not turn:
                 return
         if turn.get("local_jpeg") and not query:
-            reply = "图片已准备好。"
+            reply = "视频已自动播放。" if turn.get("clip") else "图片已准备好。"
         if query == "" and not media and not turn.get("local_jpeg"):
             reply = "想看什么图片？请说，例如，找一张熊猫图片。"
         if media.get("image") and not query and not turn.get("local_jpeg") and hasattr(self.callbacks, "xiaoImage"):
@@ -1290,3 +1493,4 @@ class XiaoClient:
                 channel.close()
             except Exception:
                 pass
+

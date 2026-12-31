@@ -57,4 +57,15 @@ final class StudyDeck {
         }
         return rows;
     }
+    /** Next card in a stable voice cycle, without needing any screen tap. */
+    static String nextCard(android.content.Context context){
+        ArrayList<String[]> all=new ArrayList<>();
+        for(int s=0;s<SUBJECTS.length;s++)for(String[] row:cards(s))all.add(new String[]{SUBJECTS[s],row[1],row[2],row[3]});
+        android.content.SharedPreferences prefs=context.getSharedPreferences("xz_cards",0);
+        int at=Math.floorMod(prefs.getInt("voice_seq",0),all.size());
+        String[] row=all.get(at);
+        prefs.edit().putInt("voice_seq",(at+1)%all.size()).apply();
+        String text="study:"+row[0]+" · "+row[2]+"\n"+row[3];
+        return text.length()<=600?text:null;
+    }
 }

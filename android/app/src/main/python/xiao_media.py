@@ -67,7 +67,7 @@ def picture_query(transcript):
     return subject
 
 
-def thumbnails(page):
+def thumbnails(page, limit=5):
     import html
     # Only public Bing thumbnails, never arbitrary full-resolution URLs in HTML.
     body = html.unescape(page).replace("\\/", "/")
@@ -77,5 +77,19 @@ def thumbnails(page):
         if url not in seen:
             seen.add(url)
             yield url + "&w=480&h=320&c=6&pid=Api"
-            if len(seen) == 3:
+            if len(seen) == limit:
+                return
+
+
+def originals(page, limit=4):
+    """Full-size result links from Bing's iusc JSON payload, used only if thumbs fail."""
+    import html
+    body = html.unescape(page).replace("\\/", "/")
+    seen = set()
+    for match in re.finditer(r'"murl":"(https://[^"]{8,500})"', body):
+        url = match[1].replace("\\u0026", "&")
+        if url not in seen and " " not in url and '"' not in url:
+            seen.add(url)
+            yield url
+            if len(seen) == limit:
                 return

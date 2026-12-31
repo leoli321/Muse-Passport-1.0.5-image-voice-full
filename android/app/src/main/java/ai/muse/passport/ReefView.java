@@ -37,8 +37,8 @@ final class ReefView extends View {
         final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
         final Path path=new Path();
         final Shader water=new LinearGradient(0,0,0,152,new int[]{0xff139ba6,0xff006787,0xff042d50,0xff061b33},null,Shader.TileMode.CLAMP);
-        final int[] colors={0xffff9835,0xff59e8df,0xffffd75a,0xfffc7769,0xff86b7ff,0xffffb528,0xff66e4dd};
-        final double[][] school=new double[7][6];
+        final int[] colors={0xffff9835,0xff59e8df,0xffffd75a,0xfffc7769,0xff86b7ff,0xffffb528,0xff66e4dd,0xffff8fb3,0xff9be86e};
+        final double[][] school=new double[9][6];
         final double[][] vertices=new double[99][3];
         final double[][] faces=new double[80][6];
         final Random seed=new Random();
@@ -70,11 +70,16 @@ final class ReefView extends View {
                 double r=i%5==0?1.55:.52;
                 oval(c,x,y,r,r,0x5582ebfe);oval(c,x-.35*r,y-.45*r,r*.28,r*.22,0xaaefffff);
             }
-            for(int i=0;i<7;i++){
-                double a=t*(.29+i*.019)+i*2.47;
-                double[] f=school[i];f[0]=94*sin(a)+8*cos(i*1.8);
-                f[1]=-29+i*9+4*sin(a*2.3);f[2]=65*cos(a)+i*2;
-                f[3]=a;f[4]=i;f[5]=i%3==0?1.2:.82;
+            for(int i=0;i<9;i++){
+                double speed=.24+(i%4)*.07,depth=(i*37)%3;
+                double a=t*speed+i*1.31;
+                double rx=74+(i*13)%40,rz=48+(i*17)%30;
+                double x=Math.sin(i*2.1)*22+rx*sin(a)+4*sin(a*5+i);
+                double z=Math.cos(i*1.7)*16+rz*cos(a);
+                double y=-26+i*7+6*sin(a*1.9+i)+depth*2;
+                double dx=rx*cos(a),dz=-rz*sin(a);
+                double[] f=school[i];f[0]=x;f[1]=y;f[2]=z;
+                f[3]=Math.atan2(-dz,dx)+.14*sin(t*2.4+i);f[4]=i;f[5]=i%3==0?1.18:.8;
             }
             Arrays.sort(school,(a,b)->Double.compare(b[2],a[2]));
             for(double[] fish:school)drawFish(c,fish,t);
@@ -103,7 +108,7 @@ final class ReefView extends View {
             return Color.rgb((int)Math.min(255,Color.red(col)*factor),(int)Math.min(255,Color.green(col)*factor),(int)Math.min(255,Color.blue(col)*factor));
         }
         void drawFish(Canvas c,double[] f,double t){
-            x=f[0];y=f[1];z=f[2];yaw=f[3];scale=f[5];phase=t*7+f[4];
+            x=f[0];y=f[1];z=f[2];yaw=f[3];scale=f[5];phase=t*(5.5+(f[4]%3)*1.6)+f[4];
             int col=colors[(int)f[4]];
             double[] a=vertices[90],b=vertices[91],d=vertices[92],e=vertices[93];
             point(a,-10,0,0);point(b,-19,-7,4*sin(phase));point(d,-17,0,3*sin(phase));point(e,-19,7,4*sin(phase));

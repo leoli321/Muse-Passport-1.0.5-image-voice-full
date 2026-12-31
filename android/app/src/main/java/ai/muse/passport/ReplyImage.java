@@ -61,7 +61,7 @@ final class ReplyImage {
         paint.setColor(Color.WHITE);
         paint.setTextSize(22);
         paint.setTextAlign(Paint.Align.CENTER);
-        canvas.drawText("Passport   1.0.43",120,127,paint);
+        canvas.drawText("Passport   1.0.45",120,127,paint);
         ByteArrayOutputStream buffer=new ByteArrayOutputStream();
         bmp.compress(Bitmap.CompressFormat.JPEG,QUALITY,buffer);
         bmp.recycle();
@@ -78,6 +78,19 @@ final class ReplyImage {
         }
         result = jpeg == null ? "图片格式无法解码（" + raw.length + " 字节）" : "已转换为 " + jpeg.length + " 字节，等待 Passport 显示";
         return jpeg;
+    }
+
+    /** Encodes a captured video frame into the same board-safe JPEG. */
+    static byte[] fromBitmap(Bitmap bmp) {
+        if (bmp == null) return null;
+        try {
+            ByteArrayOutputStream raw = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 90, raw);
+            return toJpeg(raw.toByteArray(), "inline");
+        } catch (RuntimeException e) {
+            Log.w(TAG, "frame encode failed: " + e);
+            return null;
+        }
     }
 
     /** Blocking; called from a background thread by passport_bridge.py. */
@@ -185,3 +198,5 @@ final class ReplyImage {
         return jpg.toByteArray();
     }
 }
+
+

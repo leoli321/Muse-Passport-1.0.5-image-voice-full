@@ -38,6 +38,7 @@
 #include "muse_text.h"
 #include "muse_voice.h"
 #include "muse_passport_reader.h"
+#include "muse_passport_tool.h"
 #include "muse_wifi.h"
 
 static const char *TAG = "muse_menu";
@@ -65,6 +66,11 @@ static const char *TAG = "muse_menu";
  * needs a long press or a third button.
  */
 typedef enum {
+    ITEM_XIAO_NEWS,
+    ITEM_XIAO_ECON,
+    ITEM_XIAO_MUSIC,
+    ITEM_XIAO_CLASSIC,
+    ITEM_XIAO_STUDY,
     ITEM_VOLUME,
     ITEM_SPEAKER,
     ITEM_FOLLOW,
@@ -83,6 +89,11 @@ typedef enum {
 } item_t;
 
 static const char *const ITEM_NAMES[ITEM_COUNT] = {
+    [ITEM_XIAO_NEWS] = "小智·新闻广播",
+    [ITEM_XIAO_ECON] = "小智·经济之声",
+    [ITEM_XIAO_MUSIC] = "小智·音乐广播",
+    [ITEM_XIAO_CLASSIC] = "小智·经典音乐",
+    [ITEM_XIAO_STUDY] = "小智·学习卡片",
 #if CONFIG_MUSE_PHONE_BRIDGE
     [ITEM_VOLUME] = MUSE_UI_TEXT("Volume", "音量"),
     [ITEM_SPEAKER] = MUSE_UI_TEXT("Speaker", "回复朗读"),
@@ -106,6 +117,11 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
 
 /* What the talk button does on each row. */
 static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
+    [ITEM_XIAO_NEWS] = MUSE_UI_TEXT("Play", "播放"),
+    [ITEM_XIAO_ECON] = MUSE_UI_TEXT("Play", "播放"),
+    [ITEM_XIAO_MUSIC] = MUSE_UI_TEXT("Play", "播放"),
+    [ITEM_XIAO_CLASSIC] = MUSE_UI_TEXT("Play", "播放"),
+    [ITEM_XIAO_STUDY] = MUSE_UI_TEXT("Next", "下一张"),
     [ITEM_VOLUME] = MUSE_UI_TEXT("Change", "调整"),
     [ITEM_SPEAKER] = MUSE_UI_TEXT("Toggle", "切换"),
     [ITEM_FOLLOW] = MUSE_UI_TEXT("Resume", "恢复"),
@@ -407,6 +423,26 @@ static void activate(int item)
 {
     ESP_LOGI(TAG, "select %s", ITEM_NAMES[item]);
     switch (item) {
+    case ITEM_XIAO_NEWS:
+        muse_passport_tool_run("radio:0");
+        muse_menu_close();
+        return;
+    case ITEM_XIAO_ECON:
+        muse_passport_tool_run("radio:1");
+        muse_menu_close();
+        return;
+    case ITEM_XIAO_MUSIC:
+        muse_passport_tool_run("radio:2");
+        muse_menu_close();
+        return;
+    case ITEM_XIAO_CLASSIC:
+        muse_passport_tool_run("radio:3");
+        muse_menu_close();
+        return;
+    case ITEM_XIAO_STUDY:
+        muse_passport_tool_run("study-next");
+        muse_menu_close();
+        return;
     case ITEM_VOLUME:
         muse_settings_set_volume(next_step(VOLUME_STEPS, COUNT(VOLUME_STEPS), muse_settings_volume()));
         muse_voice_request_chirp();

@@ -5,10 +5,33 @@ import java.util.*;
 import java.util.concurrent.TimeUnit;
 import okhttp3.*;
 
-/** Two curated news streams. Never forward credentials or accept arbitrary media hosts. */
+/** Curated public radio streams for phone playback and Passport casting. */
 final class XiaoRadio {
-    static final String[] NAMES={"中国之声","经济之声"};
-    static final String[] LIVE={"https://ngcdn001.cnr.cn/live/zgzs/index.m3u8","https://ngcdn002.cnr.cn/live/jjzs/index.m3u8"};
+    static final String[] NAMES={"新闻广播 · 中国之声","财经广播 · 经济之声","音乐广播 · 音乐之声","经典音乐广播"};
+    static final String[] SHORT={"中国之声","经济之声","音乐之声","经典音乐广播"};
+    static final String[] LIVE={
+        "https://ngcdn001.cnr.cn/live/zgzs/index.m3u8",
+        "https://ngcdn002.cnr.cn/live/jjzs/index.m3u8",
+        "https://ngcdn001.cnr.cn/live/yyzs/index.m3u8",
+        "https://ngcdn001.cnr.cn/live/dszs/index.m3u8"
+    };
+    static final int COUNT=LIVE.length;
+    static final String[] ALIASES={"中国之声","新闻广播","经济之声","财经广播","音乐之声","音乐广播","经典音乐广播","经典音乐"};
+    static int parse(String url){
+        if(url==null || !url.startsWith("radio:"))return -1;
+        try{
+            int at=Integer.parseInt(url.substring(6));
+            return at>=0 && at<COUNT?at:-1;
+        }catch(NumberFormatException e){return -1;}
+    }
+    static int match(String text){
+        if(text==null)return -1;
+        if(text.contains("经典音乐") || text.contains("经典广播"))return 3;
+        if(text.contains("音乐之声") || text.contains("音乐广播"))return 2;
+        if(text.contains("经济之声") || text.contains("财经广播"))return 1;
+        if(text.contains("中国之声") || text.contains("新闻广播"))return 0;
+        return -1;
+    }
     private static final OkHttpClient HTTP=new OkHttpClient.Builder()
         .followRedirects(false).followSslRedirects(false).callTimeout(8,TimeUnit.SECONDS).build();
     private static byte[] get(HttpUrl url,int max,ReplyAudio.Check check,ReplyAudio.CallHolder calls)throws Exception{

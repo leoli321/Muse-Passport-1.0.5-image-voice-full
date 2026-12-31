@@ -17,6 +17,45 @@ final class XiaoMedia {
             .proxy(Proxy.NO_PROXY).dns(XiaoMedia::publicAddresses)
             .followRedirects(false).followSslRedirects(false)
             .connectTimeout(6,TimeUnit.SECONDS).readTimeout(10,TimeUnit.SECONDS).build();
+    /** Public online-music hosts only; uses the phone's normal VPN/network route. */
+    private static final OkHttpClient MUSIC = new OkHttpClient.Builder()
+            .followRedirects(true).followSslRedirects(true)
+            .connectTimeout(6,TimeUnit.SECONDS).readTimeout(12,TimeUnit.SECONDS).build();
+
+    static boolean musicHost(String host){
+        return "music.163.com".equals(host) || "audio-ssl.itunes.apple.com".equals(host)
+                || "audio.itunes.apple.com".equals(host) || (host!=null && host.endsWith(".music.126.net")
+                && host.length()>".music.126.net".length() && !host.startsWith("."));
+    }
+    static boolean musicUrl(String url){
+        HttpUrl u=url==null?null:HttpUrl.parse(url);
+        return u!=null && u.isHttps() && u.port()==443 && u.username().isEmpty()
+                && u.password().isEmpty() && musicHost(u.host());
+    }
+    private static byte[] downloadMusic(String url,long millis,ReplyAudio.Check check)throws Exception {
+        long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.min(millis,18000));
+        Call call=MUSIC.newCall(new Request.Builder().url(url).build());
+        call.timeout().deadlineNanoTime(end);
+        try(Response response=call.execute()){
+            ResponseBody body=response.body();
+            if(!response.isSuccessful() || body==null || body.contentLength()>16*1024*1024)
+                throw new IOException("Music unavailable or too large");
+            HttpUrl last=response.request().url();
+            if(!musicHost(last.host()) || last.host().endsWith(".music.126.net") && !last.isHttps()
+                    && !last.encodedPath().endsWith(".mp3"))
+                throw new IOException("Unexpected music host");
+            ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+            InputStream stream=body.byteStream();
+            byte[] buf=new byte[16384];
+            for(int n;(n=stream.read(buf))!=-1;){
+                check.run();
+                if(bytes.size()+n>16*1024*1024)throw new IOException("Music too large");
+                bytes.write(buf,0,n);
+            }
+            if(bytes.size()<1024)throw new IOException("Music empty or unavailable");
+            return bytes.toByteArray();
+        }
+    }
 
     static List<InetAddress> publicAddresses(String host) throws UnknownHostException {
         List<InetAddress> addresses = Dns.SYSTEM.lookup(host);
@@ -37,6 +76,7 @@ final class XiaoMedia {
         return download(url,image,millis,check,false);
     }
     static byte[] download(String url, boolean image, long millis, ReplyAudio.Check check,boolean video) throws Exception {
+        if(!image && !video && musicUrl(url))return downloadMusic(url,millis,check);
         int limit = (image ? 6 : 16) * 1024 * 1024;
         long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.min(millis, image ? 10000 : 18000));
         HttpUrl target = HttpUrl.parse(url);

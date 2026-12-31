@@ -113,6 +113,19 @@ class Bridge(MuseBridge):
             request = json.loads(data)
             path = request.get("path", "")
             local = path.partition("?")[0]
+            if local == "/passport/tool":
+                if request.get("verb") != "GET":
+                    raise ValueError("Local endpoints require GET")
+                query = parse_qs(urlsplit(path).query)
+                tool = (query.get("id") or [""])[0]
+                ok = False
+                if self._selected() and hasattr(self.callbacks, "armXiaoTool"):
+                    try:
+                        ok = bool(self.callbacks.armXiaoTool(tool))
+                    except Exception:
+                        ok = False
+                await self._respond(identifier, json.dumps({"ok": ok}, ensure_ascii=False).encode())
+                return
             if local == "/passport/image" and self.xiao_mode:
                 query = parse_qs(urlsplit(path).query)
                 turn = self.xiao.current_turn
