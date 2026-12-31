@@ -139,20 +139,12 @@ private TextView boardVolume;
         int[] cctv=TvLive.ofGroup(TvLive.CCTV),sat=TvLive.ofGroup(TvLive.SATELLITE);
         String[] groups={
             "央视频道（"+cctv.length+"）",
-            "卫视频道与卡通（"+sat.length+"）","境外电视 · 官方网页（凤凰卫视等）"};
+            "卫视频道与卡通（"+sat.length+"）","境外直播 · 凤凰卫视等（"+TvLive.ofGroup(TvLive.WORLD).length+"）"};
         new AlertDialog.Builder(this).setTitle("电视直播 · 选择分组").setItems(groups,(d,g)->{
-            if(g==2){
-                new AlertDialog.Builder(this).setTitle("官方直播网页 · 仅手机观看")
-                        .setItems(TvLive.WEB_NAMES,(dd,i)->{
-                            try{startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(TvLive.WEB_URLS[i])));}
-                            catch(android.content.ActivityNotFoundException e){notice("请安装浏览器");}
-                        }).setNegativeButton("返回",null).show();
-                return;
-            }
-            int[] ids=g==0?cctv:sat;
+            int[] ids=g==0?cctv:g==1?sat:TvLive.ofGroup(TvLive.WORLD);
             String[] labels=new String[ids.length];
             for(int i=0;i<ids.length;i++)labels[i]=TvLive.NAMES[ids[i]];
-            new AlertDialog.Builder(this).setTitle(g==0?"电视直播 · 央视":"电视直播 · 卫视与卡通")
+            new AlertDialog.Builder(this).setTitle(g==0?"电视直播 · 央视":g==1?"电视直播 · 卫视与卡通":"境外直播 · 播放受地区限制")
                     .setItems(labels,(dd,i)->tvDialog(ids[i])).setNegativeButton("返回",null).show();
         }).setNegativeButton("关闭",null).show();
     }
@@ -187,47 +179,81 @@ private TextView boardVolume;
         controls.setAnchorView(video);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机电视 · "+TvLive.NAMES[channel])
                 .setView(frame).setNegativeButton("关闭",null)
-                .setNeutralButton("投送电视画面到板子",null).create();
+                .setNeutralButton("投送直播到板子",null).create();
         TvSource source=new TvSource(channel,video,dialog);
+        LiveCast[] live={null};
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
             Button b=dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
-            if(!video.isPlaying()){notice("请等电视画面开始播放后再投送");return;}
-            b.setEnabled(false);b.setText("正在抓取电视画面…");
-            captureTvFrames(video,new byte[12][],0,b);
+            if(live[0]!=null&&!live[0].closed){live[0].close();return;}
+            if(!video.isPlaying()){notice("请等直播开始播放后再投送");return;}
+            if(!BridgeService.passportLinked){notice("请先连接 Passport");return;}
+            live[0]=new LiveCast(video,b);live[0].run();
         }));
-        dialog.setOnDismissListener(d->{tick.removeCallbacks(source);controls.hide();video.stopPlayback();});
+        dialog.setOnDismissListener(d->{
+            if(live[0]!=null)live[0].close();
+            tick.removeCallbacks(source);controls.hide();video.stopPlayback();
+        });
         dialog.show();
         video.setOnPreparedListener(mp->{tick.removeCallbacks(source);if(dialog.isShowing())mp.start();});
         video.setOnErrorListener((mp,what,extra)->{if(dialog.isShowing())source.next();return true;});
         source.start();
     }
-    private void captureTvFrames(VideoView video,byte[][] frames,int at,Button button){
-        if(!button.isAttachedToWindow())return;
-        if(at>=frames.length||frames[at]!=null){
-            boolean ready=frames[0]!=null;
-            button.setEnabled(true);button.setText("投送电视画面到板子");
-            if(!ready){notice("没有抓到电视画面，请稍后再试");return;}
-            clipVersion++;
-            if(getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))notice(BridgeService.queueCast(frames,false));
-            else notice("请先选择小智");
-            return;
+    /** A single capture/encode is in flight. Replacing the last complete JPEG
+     * drops stale frames instead of building latency on slow BLE links. */
+    private final class LiveCast implements Runnable {
+        final VideoView video;
+        final Button button;
+        final int version;
+        final java.util.concurrent.ExecutorService worker=java.util.concurrent.Executors.newSingleThreadExecutor();
+        boolean closed;
+        long token;
+        int misses;
+        LiveCast(VideoView v,Button b){
+            video=v;button=b;version=++clipVersion;
+            button.setText("停止直播投送");
         }
-        int w=video.getWidth(),h=video.getHeight();
-        if(w<=0||h<=0){button.setEnabled(true);button.setText("投送电视画面到板子");notice("电视画面尚未准备好");return;}
-        float fit=Math.min(1f,Math.min(384f/w,256f/h));
-        android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(Math.max(1,Math.round(w*fit)),Math.max(1,Math.round(h*fit)),android.graphics.Bitmap.Config.ARGB_8888);
-        android.view.PixelCopy.request(video,bmp,result->{
-            if(result!=android.view.PixelCopy.SUCCESS){bmp.recycle();runOnUiThread(()->{button.setEnabled(true);button.setText("投送电视画面到板子");notice("抓取电视画面失败");});return;}
-            new Thread(()->{
-                byte[] jpg=ClipFrames.encode(bmp);bmp.recycle();
-                runOnUiThread(()->{
-                    if(!button.isAttachedToWindow())return;
-                    if(jpg==null){button.setEnabled(true);button.setText("投送电视画面到板子");notice("电视画面编码失败");return;}
-                    frames[at]=jpg;
-                    tick.postDelayed(()->captureTvFrames(video,frames,at+1,button),240);
-                });
-            }).start();
-        },new Handler(Looper.getMainLooper()));
+        void close(){
+            if(closed)return;
+            closed=true;
+            tick.removeCallbacks(this);
+            worker.shutdown();
+            if(token!=0)BridgeService.stopLive(token);
+            button.setText("投送直播到板子");
+        }
+        void next(boolean ok){
+            if(closed)return;
+            if(ok)misses=0;
+            else if(++misses>=15){notice("无法获取直播画面，已停止投送");close();return;}
+            tick.postDelayed(this,ok?125:350);
+        }
+        @Override public void run(){
+            if(closed)return;
+            if(version!=clipVersion||!button.isAttachedToWindow()||
+                    !getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)||
+                    (token!=0&&!BridgeService.isLive(token))){close();return;}
+            int w=video.getWidth(),h=video.getHeight();
+            if(!video.isPlaying()||w<1||h<1){next(false);return;}
+            float fit=Math.min(192f/w,128f/h);
+            android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(
+                    Math.max(1,Math.round(w*fit)),Math.max(1,Math.round(h*fit)),android.graphics.Bitmap.Config.ARGB_8888);
+            try{
+                android.view.PixelCopy.request(video,bmp,result->{
+                    if(closed||result!=android.view.PixelCopy.SUCCESS){bmp.recycle();next(false);return;}
+                    worker.execute(()->{
+                        byte[] jpeg=null;
+                        try{jpeg=ClipFrames.encode(bmp);}catch(RuntimeException ignored){}finally{bmp.recycle();}
+                        byte[] frame=jpeg;
+                        tick.post(()->{
+                            if(closed||version!=clipVersion){close();return;}
+                            if(frame==null){next(false);return;}
+                            if(token==0)token=BridgeService.beginLive(frame);
+                            else if(!BridgeService.setLive(token,frame)){close();return;}
+                            next(true);
+                        });
+                    });
+                },tick);
+            }catch(IllegalArgumentException badSurface){bmp.recycle();next(false);}
+        }
     }
     private void changeBoardVolume(){
         LinearLayout box=group();TextView val=text("目标音量 30%",17,INK,true);add(box,val,12);
@@ -291,12 +317,12 @@ private TextView boardVolume;
         String[] facts={"鱼鳃通过水流进行气体交换，吸收水里的溶解氧。","鱼通过身体和尾部摆动前进，鱼鳍帮助转向和平衡。","水草在有光时可以进行光合作用，昼夜都会进行呼吸作用。","离观察者越远的鱼看起来越小，这是透视效果。"};
         int[] page={0};TextView fact=text(facts[0],16,INK,true);add(box,fact,12);
         Button more=button("换一条小知识",false);more.setOnClickListener(v->fact.setText(facts[++page[0]%facts.length]));add(box,more,6);
-        Button send=button("投送游动鱼群 · 自动播放 3 轮",true);
+        Button send=button("重新投送 · 写实鱼缸",true);
         send.setOnClickListener(v->{
             int version=++clipVersion;send.setEnabled(false);
             new Thread(()->{
                 byte[][] frames;
-                try{frames=ReefView.clip();}catch(Exception e){runOnUiThread(()->{send.setEnabled(true);notice("鱼缸预览生成失败");});return;}
+                try{frames=ReefView.clip(MainActivity.this);}catch(Exception e){runOnUiThread(()->{send.setEnabled(true);notice("鱼缸预览生成失败");});return;}
                 runOnUiThread(()->{
                     if(isDestroyed()||isFinishing())return;
                     send.setEnabled(true);
@@ -305,8 +331,12 @@ private TextView boardVolume;
                 });
             },"ReefPreview").start();
         });add(box,send,8);
-        add(box,text("板端每轮 12 帧，旧版固件按轮询逐图显示。可在小智页面停止投送。",13,MUTED,false),10);
+        add(box,text("打开后自动投送。新固件全宽循环播放，旧固件逐图显示。",13,MUTED,false),10);
+        Button stop=button("停止板子鱼缸",false);
+        stop.setOnClickListener(v->{clipVersion++;BridgeService.cancelCast();notice("已停止投送");});
+        add(box,stop,6);
         sheet("浅海鱼缸",box);
+        send.performClick();
     }
     private void refreshMedia(boolean xiao){
         if(boardVolume!=null && !boardVolume.getText().toString().equals(BridgeService.volumeInfo))boardVolume.setText(BridgeService.volumeInfo);
@@ -499,7 +529,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.46",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.47",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -635,7 +665,7 @@ private TextView boardVolume;
             catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
         });
         add(xiaoPanel,clip,6);
-        add(xiaoPanel,text("前 6 秒压缩为 12 帧无声动画，最多 54 KB。板子空闲时自动播放，旧固件逐图显示。",13,MUTED,false),6);
+        add(xiaoPanel,text("前 6 秒压缩为 36 帧无声动画。直播请在播放器里选择投送并保持窗口开启。旧固件逐图显示。",13,MUTED,false),6);
         cancelPicture.setText("停止投送 · 取消图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);

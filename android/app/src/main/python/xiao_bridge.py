@@ -16,17 +16,21 @@ class BoardCast:
         self.multi = False
         self.activity = 0
 
-    def load(self, cb, token):
+    def load(self, cb, token, motion=False):
         frames = cb.boardFrames(token)
         if frames is None or len(frames) != 12:
             return False
         frames = tuple(bytes(f) for f in frames)
-        if any(not (0 < len(f) <= 4608) for f in frames):
+        if any(not (0 < len(f) <= 6144) for f in frames):
             return False
         self.token, self.frames = token, frames
         self.index = self.seq = self.done = self.cycle = 0
         self.multi = False
+        self.motion = motion
+        self.live = hasattr(cb, "boardLive") and cb.boardLive(token) is True
         self.rounds = 3 if cb.boardReef(token) else 1
+        self.pinned = None
+        self.last_frame = -1
         self.activity = asyncio.get_running_loop().time()
         return True
 
@@ -46,10 +50,16 @@ class BoardCast:
             self.prime = False
             await bridge._respond(identifier, b'{"ok":true,"result":{"chat_events":[],"agent_busy":false}}')
             return
-        if self.seq and after >= self.seq and self.done == len(self.frames):
-            if self.cycle + 1 < self.rounds:
+        if self.motion and self.seq and after >= self.seq:
+            # Acknowledged motion streams advance on image requests, not polls.
+            if now - self.activity > 18:
+                cb.boardEnd(self.token, "板子取帧超时，已停止投送")
+                self.frames = ()
+        elif self.seq and after >= self.seq and self.done == len(self.frames):
+            if self.live or self.cycle + 1 < self.rounds:
                 self.cycle += 1
                 self.seq = self.index = self.done = 0
+                self.last_frame = -1
             else:
                 cb.boardEnd(self.token, "板子已取完全部压缩帧")
                 self.frames = ()
@@ -64,7 +74,7 @@ class BoardCast:
                 self.frames = ()
         if self.frames and not self.seq:
             # Keep the 0x15a tag and 12-frame count even after a longer clip.
-            base = (0x15a << 40) | (12 << 32)
+            base = ((0x15b << 40) | (255 << 32)) if self.motion else ((0x15a << 40) | (12 << 32))
             self.seq = max(base + (self.token & 0xffffff), after + 1)
             if self.seq >= base + (1 << 32):
                 cb.boardEnd(self.token, "板子游标已过期，请重新连接")
@@ -84,14 +94,33 @@ class BoardCast:
             size = int(query.get("n", ["1800"])[0])
             frame = int(query.get("f", ["0"])[0])
             index = frame + self.index
-            if (not self.frames or frame < 0 or index >= len(self.frames)
-                    or not 0 < size <= 1800 or not 0 <= offset <= len(self.frames[index])
+            if (not self.frames or frame < 0 or (not self.motion and index >= len(self.frames))
+                    or not 0 < size <= 1800 or not 0 <= offset <= 6144
                     or bridge.callbacks.boardToken() != self.token):
                 raise ValueError()
         except (ValueError, IndexError):
             await bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
             return
-        jpeg = self.frames[index]
+        if self.motion or self.live:
+            # The capture thread can replace the latest frame between two
+            # chunk reads. Pin one immutable JPEG per frame number.
+            if index != self.last_frame:
+                if offset or index != self.last_frame + 1:
+                    await bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
+                    return
+                fresh = bridge.callbacks.boardMotion(self.token, index)
+                if not fresh or len(fresh) > 6144:
+                    bridge.callbacks.boardEnd(self.token, "本段播放数据已发送")
+                    self.frames = ()
+                    await bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 410, 1)))
+                    return
+                self.pinned, self.last_frame = bytes(fresh), index
+            jpeg = self.pinned
+        else:
+            jpeg = self.frames[index]
+        if offset > len(jpeg):
+            await bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
+            return
         self.activity = asyncio.get_running_loop().time()
         self.multi |= frame > 0
         await bridge._respond(identifier, jpeg[offset:offset + size])
@@ -227,7 +256,7 @@ class Bridge(MuseBridge):
                     elif self.xiao.enabled() and hasattr(self.callbacks, "boardToken"):
                         token = self.callbacks.boardToken()
                         if token and not self.xiao.busy():
-                            if token != cast.token and not cast.load(self.callbacks, token):
+                            if token != cast.token and not cast.load(self.callbacks, token, query.get("motion") == ["1"]):
                                 self.callbacks.boardEnd(token, "压缩帧异常，请重新投送")
                             elif cast.frames:
                                 return await cast.history(self, identifier, query)

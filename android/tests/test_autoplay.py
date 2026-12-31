@@ -90,3 +90,36 @@ class Autoplay(unittest.IsolatedAsyncioTestCase):
         self.b.session.command = AsyncMock()
         await self.b._command(OPEN, 9, b'{"verb":"GET","path":"/chat/history?mirror=1&after_seq=1"}')
         self.b.session.command.assert_awaited_once()
+
+    async def test_live_pin_and_rollover(self):
+        cb = self.b.callbacks
+        cb.boardLive.return_value = True
+        cb.boardMotion.side_effect = [b'a'*4090, b'b'*3000]
+        body = await self.get('/chat/history?mirror=1&motion=1&after_seq=0')
+        seq = json.loads(body)['result']['chat_events'][0]['seq']
+        self.assertEqual(seq >> 40, 0x15b)
+        self.assertEqual((seq >> 32) & 255, 255)
+        path = '/passport/image?id=%d&n=1536' % seq
+        self.assertEqual(await self.get(path), b'a'*1536)
+        self.assertEqual(await self.get(path+'&off=1536'), b'a'*1536)
+        self.assertEqual(await self.get(path+'&off=3072'), b'a'*1018)
+        self.assertEqual(await self.get(path+'&f=1'), b'b'*1536)
+        self.assertEqual(await self.get(path+'&f=1&off=1536'), b'b'*1464)
+        self.assertEqual(cb.boardMotion.call_count, 2)
+        self.assertEqual(await self.rows(seq), [])
+        self.assertEqual(cb.boardEnd.call_count, 0)
+        cb.boardToken.return_value = 0
+        await self.get(path+'&f=2', 404)
+
+    async def test_motion_end_and_bounds(self):
+        cb = self.b.callbacks
+        cb.boardLive.return_value = False
+        cb.boardMotion.side_effect = [b'x'*6144, None]
+        body = await self.get('/chat/history?mirror=1&motion=1&after_seq=0')
+        seq = json.loads(body)['result']['chat_events'][0]['seq']
+        path = '/passport/image?id=%d&n=1536' % seq
+        await self.get(path+'&f=9', 404)
+        for off in (0, 1536, 3072, 4608):
+            self.assertEqual(await self.get(path+'&off=%d' % off), b'x'*1536)
+        await self.get(path+'&f=1', 410)
+        cb.boardEnd.assert_called_once()

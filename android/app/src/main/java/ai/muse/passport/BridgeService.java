@@ -497,13 +497,16 @@ public final class BridgeService extends Service {
     public String takeXiaoTrack(){return nextTrack.getAndSet(null);}
     public String trackTitle(String id){return LocalTracks.title(this,id);}
     private static final class Cast {
-        final long token, start;
+        final long token;
+        long activity=android.os.SystemClock.elapsedRealtime();
         final byte[][] frames;
         final boolean reef;
+        volatile byte[] live;
         final String label;
-        Cast(long id,byte[][] data,boolean fish,int bytes){
-            token=id;frames=data;reef=fish;start=android.os.SystemClock.elapsedRealtime();
-            label=(fish?"鱼缸":"视频")+" · 192×128 · "+data.length+" 帧 · "+((bytes+1023)/1024)+" KB";
+        Cast(long id,byte[][] data,boolean fish,byte[] stream,int bytes){
+            token=id;frames=data;reef=fish;live=stream;
+            label=stream!=null?"直播 · 192×128":(fish?"鱼缸 · 240×152":"视频 · 192×128")
+                    +" · "+data.length+" 帧 · "+((bytes+1023)/1024)+" KB";
         }
     }
     private static long serial;
@@ -511,31 +514,58 @@ public final class BridgeService extends Service {
     private static String castInfo="";
     private static long castFinished;
     static synchronized String queueCast(byte[][] frames,boolean reef){
-        if(frames==null||frames.length!=ClipFrames.COUNT)return "视频压缩失败，请换一个视频";
+        if(frames==null||frames.length!=(reef?72:ClipFrames.COUNT))return "视频压缩失败，请换一个视频";
         int bytes=0;
         for(byte[] frame:frames){
-            if(frame==null||frame.length==0||frame.length>ClipFrames.LIMIT)return "压缩帧异常";
+            if(frame==null||frame.length==0||frame.length>(reef?6144:ClipFrames.LIMIT))return "压缩帧异常";
             bytes+=frame.length;
         }
         nextPicture.set(null);nextTrack.set(null);lastPicture=frames[0];
-        cast=new Cast(++serial,frames,reef,bytes);
+        cast=new Cast(++serial,frames,reef,null,bytes);
         return castInfo=cast.label+(passportLinked?" · 等待板子自动取帧":" · 请在两分钟内连接板子");
     }
+    static synchronized long beginLive(byte[] frame){
+        nextPicture.set(null);nextTrack.set(null);
+        cast=new Cast(++serial,new byte[0][],false,frame,0);
+        castInfo=cast.label+" · 等待板子自动取帧";
+        return serial;
+    }
+    static synchronized boolean isLive(long id){return cast!=null&&cast.token==id&&cast.live!=null;}
+    static synchronized boolean setLive(long id,byte[] frame){
+        if(!isLive(id))return false;
+        cast.live=frame;return true;
+    }
+    static synchronized void stopLive(long id){if(isLive(id))cancelCast();}
     static synchronized void cancelCast(){cast=null;castInfo="";}
     static synchronized String castStatus(){
-        if(cast!=null && android.os.SystemClock.elapsedRealtime()-cast.start>120000){
-            castFinished=android.os.SystemClock.elapsedRealtime();cast=null;castInfo="投送超时，请检查蓝牙与固件后重试";
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(cast!=null && now-cast.activity>120000){
+            castFinished=now;cast=null;castInfo="投送超时，请检查蓝牙与固件后重试";
         }
-        if(cast==null&&android.os.SystemClock.elapsedRealtime()-castFinished>10000)castInfo="";
+        if(cast==null&&now-castFinished>10000)castInfo="";
         return castInfo;
     }
     public long boardToken(){castStatus();Cast c=cast;return c==null?0:c.token;}
-    public byte[][] boardFrames(long id){Cast c=cast;return c!=null&&c.token==id?c.frames:null;}
+    public boolean boardLive(long id){return isLive(id);}
     public boolean boardReef(long id){Cast c=cast;return c!=null&&c.token==id&&c.reef;}
+    public byte[][] boardFrames(long id){
+        Cast c=cast;if(c==null||c.token!=id)return null;
+        byte[][] result=new byte[12][];
+        for(int i=0;i<12;i++)result[i]=c.live!=null?c.live:c.frames[i*c.frames.length/12];
+        return result;
+    }
+    public byte[] boardMotion(long id,int frame){
+        Cast c=cast;
+        if(c==null||c.token!=id||frame<0)return null;
+        if(c.live!=null)return c.live;
+        if(!c.reef&&frame>=c.frames.length)return null;
+        return c.frames[frame%c.frames.length];
+    }
     public void boardProgress(long id,int done,int round,boolean legacy){
         synchronized(BridgeService.class){
             if(cast!=null&&cast.token==id){
-                castInfo=cast.label+(legacy?" · 逐图模式":"")+(cast.reef?" · 第 "+round+"/3 轮":"")+" · 已响应 "+done+"/"+cast.frames.length;
+                cast.activity=android.os.SystemClock.elapsedRealtime();
+                castInfo=cast.label+(legacy?" · 逐图模式":" · 连续模式")+" · 已响应 "+done+" 帧";
             }
         }
     }

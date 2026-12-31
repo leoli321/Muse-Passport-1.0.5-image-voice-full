@@ -8,7 +8,16 @@ import java.io.ByteArrayOutputStream;
 
 /** Silent JPEG strip for the C3. At most three 1536-byte reads per frame. */
 final class ClipFrames {
-    static final int COUNT=12, WIDTH=192, HEIGHT=128, LIMIT=4608;
+    static final int COUNT=36, WIDTH=192, HEIGHT=128, LIMIT=4608;
+
+    static byte[] reef(Bitmap bitmap){
+        ByteArrayOutputStream out=new ByteArrayOutputStream(6144);
+        for(int q:new int[]{87,79,70,60,50,40,30}){
+            out.reset();
+            if(bitmap.compress(Bitmap.CompressFormat.JPEG,q,out)&&out.size()<=6144)return out.toByteArray();
+        }
+        return null;
+    }
 
     static byte[] encode(Bitmap src) {
         Bitmap output=Bitmap.createBitmap(WIDTH,HEIGHT,Bitmap.Config.ARGB_8888);
@@ -22,7 +31,7 @@ final class ClipFrames {
                 int w=Math.max(1,Math.round(src.getWidth()*scale)),h=Math.max(1,Math.round(src.getHeight()*scale));
                 int x=(WIDTH-w)/2,y=(HEIGHT-h)/2;
                 canvas.drawBitmap(src,null,new Rect(x,y,x+w,y+h),brush);
-                for(int quality:new int[]{70,55,42,30}){
+                for(int quality:new int[]{62,50,40,30}){
                     out.reset();
                     if(output.compress(Bitmap.CompressFormat.JPEG,quality,out)&&out.size()<=LIMIT)
                         return out.toByteArray();

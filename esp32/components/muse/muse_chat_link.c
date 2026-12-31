@@ -567,7 +567,7 @@ static bool poll_row(bool mirror)
     }
 #if CONFIG_MUSE_PHONE_BRIDGE
     strlcat(path, "&caption=1", sizeof(path));
-    if (mirror) strlcat(path, "&mirror=1", sizeof(path));
+    if (mirror) strlcat(path, "&mirror=1&motion=1", sizeof(path));
 #endif
     return request(RX_ROW, "GET", path, false, true);
 }

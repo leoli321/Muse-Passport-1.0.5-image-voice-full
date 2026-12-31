@@ -4,10 +4,6 @@ import java.util.Locale;
 
 /** Curated public CCTV / satellite / cartoon channels, verified 2026-12-30. */
 final class TvLive {
-    // Keep official web players separate from the playable stream indexes.
-    static final String[] WEB_NAMES={"凤凰卫视 · 凤凰秀直播与回放","香港 TVB 无线新闻","香港 Now 332 新闻台","新加坡 CNA 新闻"};
-    static final String[] WEB_URLS={"https://www.fengshows.com/live","https://news.tvb.com/tc/live/C",
-            "https://news.now.com/home/live","https://www.channelnewsasia.com/watch"};
     static final int CCTV = 0, SATELLITE = 1, WORLD = 2;
     static final String[] NAMES = {
         "CCTV-1 综合",
@@ -63,6 +59,10 @@ final class TvLive {
         "兵团卫视",
         "延边卫视",
         "金鹰卡通",
+        "凤凰卫视香港台",
+        "新加坡 CNA 新闻",
+        "CNA 纪录频道",
+        "NHK WORLD-JAPAN",
     };
     /** Primary URL first, then public fallbacks. */
     static final String[][] URLS = {
@@ -119,13 +119,25 @@ final class TvLive {
         {"http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_BINGTUAN/G_BINGTUAN.m3u8"},
         {"https://srs.iyb983.cn/video/CYS/index.m3u8"},
         {"http://124.228.160.201:9901/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
+        {"https://epg.pw/stream/5f16dc7fc8aaaed3205516c63e4a8c24bca9dbba1181684244729cf574505b0e.m3u8","https://epg.pw/stream/8770e89223a086eb1b8a0c931e42296d772a8069ad3eb72540e0c434e7cb3e93.m3u8"},
+        {"https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8", "https://mumt05.tangotv.in/87NeALx2CNA/index.m3u8"},
+        {"https://amg01082-cna-amg01082c1-rlaxx-us-11304.playouts.now.amagi.tv/playlist.m3u8", "https://amg01082-cna-amg01082c1-vidaa-gb-7580.playouts.now.amagi.tv/playlist.m3u8"},
+        {"https://masterpl.hls.nhkworld.jp/hls/w/live/smarttv.m3u8", "https://media-osa.hls.nhkworld.jp/hls/w/live/master.m3u8", "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"},
     };
     /** Channels whose CDN requires the AptvPlayer UA. */
     static final boolean[] NEEDS_UA = {
-        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false
+        false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false,
+        false,
+        false,
+        false,
     };
     static final int[] GROUP = {
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        2,
+        2,
+        2,
+        2,
     };
     static final int COUNT = NAMES.length;
     static final String UA = "AptvPlayer-UA";
@@ -166,6 +178,9 @@ final class TvLive {
     static int match(String text) {
         if (text == null) return -1;
         String t = text.toUpperCase(Locale.ROOT).replace(" ", "").replace("　", "");
+        if(t.contains("凤凰")||t.contains("鳳凰"))return find("凤凰卫视香港台");
+        if(t.contains("NHK"))return find("NHK WORLD-JAPAN");
+        if(t.contains("CNA"))return find(t.contains("纪录")?"CNA 纪录频道":"新加坡 CNA 新闻");
         if (t.contains("5+") || t.contains("五加") || t.contains("体育赛事")) {
             int i = byNumber(5, true);
             if (i >= 0) return i;
