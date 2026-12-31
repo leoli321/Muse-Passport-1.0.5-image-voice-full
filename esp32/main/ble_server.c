@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "sdkconfig.h"
 #include "ble_server.h"
 #if CONFIG_MUSE_PHONE_BRIDGE
 #include "phone_bridge.h"

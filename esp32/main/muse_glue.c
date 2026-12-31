@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "sdkconfig.h"
 #include "muse_glue.h"
 #if CONFIG_MUSE_PHONE_BRIDGE
 #include "phone_bridge.h"
