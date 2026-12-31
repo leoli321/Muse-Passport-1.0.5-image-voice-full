@@ -31,7 +31,7 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.48"
+DEFAULT_CLIENT_VERSION = "1.0.49"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
@@ -87,7 +87,7 @@ def _tv_number(number, plus=False):
 def _tv_channel(text):
     t = (text or "").upper().replace(" ", "").replace("　", "")
     for aliases, name in (
-        (("凤凰卫视香港台","凤凰香港台","鳳凰衛視香港台"),"凤凰卫视香港台"),
+        (("凤凰卫视","凤凰台","鳳凰衛視","凤凰卫视香港台","凤凰香港台","鳳凰衛視香港台"),"凤凰卫视香港台"),
         (("CNA","新加坡CNA新闻","CNA新闻"),"新加坡 CNA 新闻"),
         (("CNA纪录","CNA纪录频道"),"CNA 纪录频道"),
         (("NHK","NHKWORLD","NHKWORLD-JAPAN"),"NHK WORLD-JAPAN"),
@@ -136,7 +136,10 @@ def _tv_request(text):
         r"^(?:请|帮我|给我|我要|我想|想)?(?:播放|打开|收看|看|放|切到|切换到|换到|换台到|来|调出|调)?(?:一下|下)?",
         "", t)
     rest = re.sub(r"(?:吧|啊|呀)+$", "", rest)
-    if not rest or len(rest) > 12:
+    rest = re.sub(r"(?:直播)?(?:投送到板子|投到板子|投屏到板子)$", "", rest)
+    if rest.endswith("直播"):
+        rest = rest[:-2]
+    if not rest or len(rest) > 16:
         return -1
     return _tv_channel(rest)
 
@@ -822,18 +825,12 @@ class XiaoClient:
                                     self._drop_current()
                                     return transcript, ""
                             channel = _tv_request(transcript)
-                            if channel >= 0 and hasattr(self.callbacks, "xiaoTvFrame"):
-                                self.status("正在获取电视画面…")
-                                try:
-                                    jpeg = await asyncio.wait_for(asyncio.to_thread(
-                                        self.callbacks.xiaoTvFrame, channel), 16)
-                                except Exception:
-                                    jpeg = None
-                                if jpeg and self.current_turn is turn:
-                                    turn["local_jpeg"] = bytes(jpeg)
-                                    turn["local_title"] = "电视直播 · " + TV_NAMES[channel]
-                                    self._drop_current()
-                                    return transcript, "电视直播画面"
+                            if channel >= 0 and hasattr(self.callbacks, "xiaoPlayTv"):
+                                queued = self.callbacks.xiaoPlayTv(channel)
+                                self._drop_current()
+                                if not queued:
+                                    return transcript, "请先用小智模式连接板子。"
+                                return transcript, "已请求播放" + TV_NAMES[channel] + "，请保持伴侣在前台。"
                             volume = re.fullmatch(r"(?:请)?(?:把)?(?:板子)?音量(?:调到|设为|调成|设置为)?(?:百分之)?(100|[0-9]{1,2})[%％]?", transcript.strip(" ，。！？!?"))
                             if volume and hasattr(self.callbacks, "xiaoVolume"):
                                 ok = self.callbacks.xiaoVolume(int(volume[1]))

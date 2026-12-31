@@ -25,7 +25,13 @@ final class ClipFrames {
         return null;
     }
 
-    static byte[] encode(Bitmap src) {
+    static byte[] smooth(Bitmap src){
+        return encode(src,1535);
+    }
+    static byte[] encode(Bitmap src){
+        return encode(src,LIMIT);
+    }
+    private static byte[] encode(Bitmap src,int budget) {
         Bitmap output=Bitmap.createBitmap(WIDTH,HEIGHT,Bitmap.Config.ARGB_8888);
         try {
             Canvas canvas=new Canvas(output);
@@ -36,13 +42,15 @@ final class ClipFrames {
             Rect target=new Rect(x,y,x+w,y+h);
             canvas.drawColor(Color.BLACK);
             canvas.drawBitmap(src,null,target,brush);
-            byte[] jpeg=compress(output,LIMIT);
+            byte[] jpeg=compress(output,budget);
             if(jpeg!=null)return jpeg;
             // Low-pass fallback keeps the original field of view.
             Bitmap filtered=Bitmap.createScaledBitmap(output,96,64,true);
             try{
                 canvas.drawBitmap(filtered,null,new Rect(0,0,WIDTH,HEIGHT),brush);
-                return compress(output,LIMIT);
+                jpeg=compress(output,budget);
+                // A busy scene may need a second read. Never interrupt the stream for it.
+                return jpeg!=null?jpeg:compress(output,LIMIT);
             }finally{filtered.recycle();}
         } finally {output.recycle();}
     }

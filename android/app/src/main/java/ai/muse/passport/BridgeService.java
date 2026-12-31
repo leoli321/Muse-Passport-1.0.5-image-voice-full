@@ -608,77 +608,21 @@ public final class BridgeService extends Service {
         nextPicture.set(null);cancelCast();nextTrack.set(value);
         return true;
     }
-    private static final okhttp3.OkHttpClient TV_HTTP=new okhttp3.OkHttpClient.Builder()
-            .followRedirects(true).followSslRedirects(true)
-            .connectTimeout(6,TimeUnit.SECONDS).readTimeout(8,TimeUnit.SECONDS).build();
-    private static String tvText(String url,String ua) throws Exception {
-        okhttp3.Request req=new okhttp3.Request.Builder().url(url)
-                .header("User-Agent",ua).header("Accept","*/*").build();
-        try(okhttp3.Response r=TV_HTTP.newCall(req).execute()){
-            if(!r.isSuccessful()||r.body()==null)throw new java.io.IOException("HTTP "+r.code());
-            return r.body().string();
+    // Only a resumed activity may open a player. Expire stale voice requests.
+    private static int pendingTv=-1;
+    private static long tvDeadline;
+    public boolean xiaoPlayTv(int channel){
+        if(channel<0||channel>=TvLive.COUNT||!passportLinked||!xiaoEnabled()||stopping)return false;
+        synchronized(BridgeService.class){
+            pendingTv=channel;
+            tvDeadline=android.os.SystemClock.elapsedRealtime()+20000;
         }
+        return true;
     }
-    private static byte[] tvBytes(String url,String ua) throws Exception {
-        okhttp3.Request req=new okhttp3.Request.Builder().url(url)
-                .header("User-Agent",ua).header("Accept","*/*").build();
-        try(okhttp3.Response r=TV_HTTP.newCall(req).execute()){
-            okhttp3.ResponseBody body=r.body();
-            if(!r.isSuccessful()||body==null||body.contentLength()>16*1024*1024)throw new java.io.IOException("HTTP "+r.code());
-            return body.bytes();
-        }
-    }
-    private byte[] tvFrameFromSegment(String playlistUrl,String ua){
-        java.io.File file=null;
-        try{
-            String text=tvText(playlistUrl,ua);
-            if(text==null||text.indexOf("#EXTM3U")<0)return null;
-            for(int depth=0;depth<2 && text.indexOf("#EXT-X-STREAM-INF")>=0;depth++){
-                String variant=null;
-                for(String line:text.split("\\r?\\n")){String s=line.trim();if(!s.isEmpty()&&!s.startsWith("#")){variant=s;break;}}
-                if(variant==null)return null;
-                playlistUrl=java.net.URI.create(playlistUrl).resolve(variant).toString();
-                text=tvText(playlistUrl,ua);
-                if(text==null)return null;
-            }
-            String segment=null;
-            for(String line:text.split("\\r?\\n")){String s=line.trim();if(!s.isEmpty()&&!s.startsWith("#")){segment=s;break;}}
-            if(segment==null)return null;
-            byte[] data=tvBytes(java.net.URI.create(playlistUrl).resolve(segment).toString(),ua);
-            if(data==null||data.length<1024)return null;
-            file=java.io.File.createTempFile("tvframe-",".ts",getCacheDir());
-            try(java.io.FileOutputStream out=new java.io.FileOutputStream(file)){out.write(data);}
-            android.media.MediaMetadataRetriever retriever=new android.media.MediaMetadataRetriever();
-            try{
-                retriever.setDataSource(file.getAbsolutePath());
-                android.graphics.Bitmap bmp=retriever.getFrameAtTime(600000,
-                        android.media.MediaMetadataRetriever.OPTION_CLOSEST);
-                if(bmp==null)bmp=retriever.getFrameAtTime(0);
-                return bmp==null?null:ReplyImage.fromBitmap(bmp);
-            }finally{try{retriever.release();}catch(Exception ignored){}}
-        }catch(Exception e){return null;}
-        finally{if(file!=null)file.delete();}
-    }
-    public byte[] xiaoTvFrame(int channel){
-        if(channel<0 || channel>=TvLive.COUNT)return null;
-        String ua=TvLive.NEEDS_UA[channel]?TvLive.UA:"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
-        Map<String,String> headers=new HashMap<>();headers.put("User-Agent",ua);
-        for(String url:TvLive.URLS[channel]){
-            android.media.MediaMetadataRetriever retriever=new android.media.MediaMetadataRetriever();
-            try{
-                retriever.setDataSource(url,headers);
-                android.graphics.Bitmap bmp=retriever.getFrameAtTime(-1,
-                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                if(bmp==null)bmp=retriever.getFrameAtTime(0,
-                        android.media.MediaMetadataRetriever.OPTION_CLOSEST);
-                byte[] jpeg=bmp==null?null:ReplyImage.fromBitmap(bmp);
-                if(jpeg!=null)return jpeg;
-            }catch(Exception ignored){
-            }finally{try{retriever.release();}catch(Exception ignored){}}
-            byte[] jpeg=tvFrameFromSegment(url,ua);
-            if(jpeg!=null)return jpeg;
-        }
-        return null;
+    static synchronized int takeTv(){
+        int id=pendingTv;
+        pendingTv=-1;
+        return passportLinked&&android.os.SystemClock.elapsedRealtime()<tvDeadline?id:-1;
     }
     /** Download a short model-provided video and turn it into board-safe JPEG frames. */
     public byte[][] xiaoVideoClip(String url){
