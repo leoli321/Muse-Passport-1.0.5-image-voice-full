@@ -6,15 +6,21 @@ import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import java.io.ByteArrayOutputStream;
 
-/** Silent JPEG strip for the C3. At most three 1536-byte reads per frame. */
+/** Silent JPEG strip for the C3. At most two 1536-byte reads per frame. */
 final class ClipFrames {
-    static final int COUNT=36, WIDTH=192, HEIGHT=128, LIMIT=4608;
+    static final int COUNT=36, WIDTH=192, HEIGHT=128, LIMIT=3071;
 
     static byte[] reef(Bitmap bitmap){
-        ByteArrayOutputStream out=new ByteArrayOutputStream(6144);
-        for(int q:new int[]{87,79,70,60,50,40,30}){
+        return compress(bitmap,4607);
+    }
+
+    // Stay under the BLE chunk boundary, including for detailed/noisy scenes.
+    private static byte[] compress(Bitmap frame,int budget){
+        ByteArrayOutputStream out=new ByteArrayOutputStream(budget);
+        for(int quality:new int[]{64,48,34,22,12,5}){
             out.reset();
-            if(bitmap.compress(Bitmap.CompressFormat.JPEG,q,out)&&out.size()<=6144)return out.toByteArray();
+            if(frame.compress(Bitmap.CompressFormat.JPEG,quality,out)&&out.size()<=budget)
+                return out.toByteArray();
         }
         return null;
     }
@@ -24,20 +30,20 @@ final class ClipFrames {
         try {
             Canvas canvas=new Canvas(output);
             Paint brush=new Paint(Paint.FILTER_BITMAP_FLAG);
-            ByteArrayOutputStream out=new ByteArrayOutputStream(LIMIT);
-            for(int edge:new int[]{WIDTH,160,128,96}){
-                canvas.drawColor(Color.BLACK);
-                float scale=Math.min((float)WIDTH/src.getWidth(),(float)HEIGHT/src.getHeight())*edge/WIDTH;
-                int w=Math.max(1,Math.round(src.getWidth()*scale)),h=Math.max(1,Math.round(src.getHeight()*scale));
-                int x=(WIDTH-w)/2,y=(HEIGHT-h)/2;
-                canvas.drawBitmap(src,null,new Rect(x,y,x+w,y+h),brush);
-                for(int quality:new int[]{62,50,40,30}){
-                    out.reset();
-                    if(output.compress(Bitmap.CompressFormat.JPEG,quality,out)&&out.size()<=LIMIT)
-                        return out.toByteArray();
-                }
-            }
-            return null;
+            float scale=Math.min((float)WIDTH/src.getWidth(),(float)HEIGHT/src.getHeight());
+            int w=Math.max(1,Math.round(src.getWidth()*scale)),h=Math.max(1,Math.round(src.getHeight()*scale));
+            int x=(WIDTH-w)/2,y=(HEIGHT-h)/2;
+            Rect target=new Rect(x,y,x+w,y+h);
+            canvas.drawColor(Color.BLACK);
+            canvas.drawBitmap(src,null,target,brush);
+            byte[] jpeg=compress(output,LIMIT);
+            if(jpeg!=null)return jpeg;
+            // Low-pass fallback keeps the original field of view.
+            Bitmap filtered=Bitmap.createScaledBitmap(output,96,64,true);
+            try{
+                canvas.drawBitmap(filtered,null,new Rect(0,0,WIDTH,HEIGHT),brush);
+                return compress(output,LIMIT);
+            }finally{filtered.recycle();}
         } finally {output.recycle();}
     }
 

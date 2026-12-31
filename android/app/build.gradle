@@ -11,8 +11,8 @@ android {
         applicationId 'ai.muse.passport.xztest'
         minSdk 26
         targetSdk 35
-        versionCode 53
-        versionName '1.0.47-xz-test'
+        versionCode 54
+        versionName '1.0.48-xz-test'
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake { arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON' } }
     }
