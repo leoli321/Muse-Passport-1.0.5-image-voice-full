@@ -136,18 +136,18 @@ private TextView boardVolume;
         sheet("网络直播 · 广播",box);
     }
     private void tvMenu(){
-        int[] cctv=TvLive.ofGroup(TvLive.CCTV),sat=TvLive.ofGroup(TvLive.SATELLITE);
-        String[] groups={
-            "央视频道（"+cctv.length+"）",
-            "卫视频道与卡通（"+sat.length+"）","境外直播 · 凤凰卫视等（"+TvLive.ofGroup(TvLive.WORLD).length+"）"};
+        String[] names={"央视","卫视与卡通","凤凰卫视、CNA 与 NHK"};
+        String[] groups=new String[names.length];
+        for(int i=0;i<groups.length;i++)groups[i]=names[i]+"（"+TvLive.ofGroup(i).length+"）";
         new AlertDialog.Builder(this).setTitle("电视直播 · 选择分组").setItems(groups,(d,g)->{
-            int[] ids=g==0?cctv:g==1?sat:TvLive.ofGroup(TvLive.WORLD);
+            int[] ids=TvLive.ofGroup(g);
             String[] labels=new String[ids.length];
             for(int i=0;i<ids.length;i++)labels[i]=TvLive.NAMES[ids[i]];
-            new AlertDialog.Builder(this).setTitle(g==0?"电视直播 · 央视":g==1?"电视直播 · 卫视与卡通":"境外直播 · 播放受地区限制")
-                    .setItems(labels,(dd,i)->tvDialog(ids[i])).setNegativeButton("返回",null).show();
+            new AlertDialog.Builder(this).setTitle("电视直播 · "+names[g])
+                    .setItems(labels,(dd,i)->tvDialog(ids[i],false)).setNegativeButton("返回",null).show();
         }).setNegativeButton("关闭",null).show();
     }
+    private AlertDialog tvPlayer;
     private final class TvSource implements Runnable {
         final int channel;final VideoView video;final AlertDialog dialog;int index;
         TvSource(int channel,VideoView video,AlertDialog dialog){this.channel=channel;this.video=video;this.dialog=dialog;}
@@ -167,7 +167,8 @@ private TextView boardVolume;
         }
         @Override public void run(){if(dialog.isShowing()&&!video.isPlaying())next();}
     }
-    private void tvDialog(int channel){
+    private void tvDialog(int channel,boolean autoCast){
+        if(tvPlayer!=null)tvPlayer.dismiss();
         stopPhone("电视直播");
         VideoView video=new VideoView(this);
         FrameLayout frame=new FrameLayout(this);
@@ -177,17 +178,35 @@ private TextView boardVolume;
         MediaController controls=new MediaController(this);
         video.setMediaController(controls);
         controls.setAnchorView(video);
+        LinearLayout panel=new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(frame,new LinearLayout.LayoutParams(-1,-2));
+        CheckBox smooth=new CheckBox(this);
+        smooth.setText("流畅投送 · 手机压缩（取消可提高清晰度）");
+        smooth.setChecked(getSharedPreferences("passport_ai",0).getBoolean("smooth_tv",true));
+        smooth.setOnCheckedChangeListener((v,on)->getSharedPreferences("passport_ai",0).edit().putBoolean("smooth_tv",on).apply());
+        panel.addView(smooth);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机电视 · "+TvLive.NAMES[channel])
-                .setView(frame).setNegativeButton("关闭",null)
-                .setNeutralButton("连续投送",null).create();
+                .setView(panel).setNegativeButton("关闭",null)
+                .setNeutralButton("投送到板子",null).create();
+        tvPlayer=dialog;
         TvSource source=new TvSource(channel,video,dialog);
         LiveCast[] live=castButton(dialog,video);
         dialog.setOnDismissListener(d->{
+            if(tvPlayer==dialog)tvPlayer=null;
             if(live[0]!=null)live[0].close();
             tick.removeCallbacks(source);controls.hide();video.stopPlayback();
         });
         dialog.show();
-        video.setOnPreparedListener(mp->{if(dialog.isShowing())video.start();});
+        boolean[] requested={autoCast};
+        video.setOnPreparedListener(mp->{
+            if(!dialog.isShowing())return;
+            video.start();
+            if(requested[0]){
+                requested[0]=false;
+                startCast(dialog,video,live);
+            }
+        });
         video.setOnCompletionListener(mp->{if(dialog.isShowing())source.next();});
         video.setOnErrorListener((mp,what,extra)->{if(dialog.isShowing())source.next();return true;});
         source.start();
@@ -195,14 +214,16 @@ private TextView boardVolume;
     private LiveCast[] castButton(AlertDialog dialog, VideoView video){
         LiveCast[] live={null};
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
-            Button b=dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
             if(live[0]!=null&&!live[0].closed){live[0].close();return;}
-            if(!video.isPlaying()){notice("请等画面开始播放后再投送");return;}
-            if(!BridgeService.passportLinked){notice("请先连接 Passport");return;}
-            if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先切换到小智模式");return;}
-            live[0]=new LiveCast(video,b);live[0].run();
+            startCast(dialog,video,live);
         }));
         return live;
+    }
+    private void startCast(AlertDialog dialog,VideoView video,LiveCast[] live){
+        if(!BridgeService.passportLinked){notice("请先连接 Passport");return;}
+        if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先切换到小智模式");return;}
+        live[0]=new LiveCast(video,dialog.getButton(AlertDialog.BUTTON_NEUTRAL));
+        live[0].run();
     }
     /** A single capture/encode is in flight. Replacing the last complete JPEG
      * drops stale frames instead of building latency on slow BLE links. */
@@ -224,7 +245,7 @@ private TextView boardVolume;
             tick.removeCallbacks(this);
             worker.shutdown();
             if(token!=0)BridgeService.stopLive(token);
-            button.setText("连续投送");
+            button.setText("投送到板子");
         }
         void next(boolean ok){
             if(closed)return;
@@ -234,7 +255,7 @@ private TextView boardVolume;
         }
         @Override public void run(){
             if(closed)return;
-            if(version!=clipVersion||!button.isAttachedToWindow()||
+            if(!BridgeService.passportLinked||version!=clipVersion||!button.isAttachedToWindow()||
                     !getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)||
                     (token!=0&&!BridgeService.isLive(token))){close();return;}
             int w=video.getWidth(),h=video.getHeight();
@@ -248,7 +269,10 @@ private TextView boardVolume;
                     if(closed||result!=android.view.PixelCopy.SUCCESS){bmp.recycle();next(false);return;}
                     worker.execute(()->{
                         byte[] jpeg=null;
-                        try{jpeg=ClipFrames.encode(bmp);}catch(RuntimeException ignored){}finally{bmp.recycle();}
+                        try{
+                            boolean smooth=getSharedPreferences("passport_ai",0).getBoolean("smooth_tv",true);
+                            jpeg=smooth?ClipFrames.smooth(bmp):ClipFrames.encode(bmp);
+                        }catch(RuntimeException ignored){}finally{bmp.recycle();}
                         byte[] frame=jpeg;
                         tick.post(()->{
                             if(closed||version!=clipVersion){close();return;}
@@ -319,8 +343,8 @@ private TextView boardVolume;
     }
     private void aquarium(){
         LinearLayout box=group();
-        ReefView reef=new ReefView(this);box.addView(reef,new LinearLayout.LayoutParams(-1,dp(192)));
-        add(box,text("轻触鱼缸暂停或继续。观察鱼尾的摆动和鱼鳍的方向变化。",14,MUTED,false),10);
+        ReefView reef=new ReefView(this);box.addView(reef,new LinearLayout.LayoutParams(-1,-2));
+        add(box,text("轻触画面暂停或继续。小丑鱼与深海鮟鱇鱼（灯笼鱼）同游的幻想水族箱。",14,MUTED,false),10);
         String[] facts={"鱼鳃通过水流进行气体交换，吸收水里的溶解氧。","鱼通过身体和尾部摆动前进，鱼鳍帮助转向和平衡。","水草在有光时可以进行光合作用，昼夜都会进行呼吸作用。","离观察者越远的鱼看起来越小，这是透视效果。"};
         int[] page={0};TextView fact=text(facts[0],16,INK,true);add(box,fact,12);
         Button more=button("换一条小知识",false);more.setOnClickListener(v->fact.setText(facts[++page[0]%facts.length]));add(box,more,6);
@@ -342,7 +366,7 @@ private TextView boardVolume;
         Button stop=button("停止板子鱼缸",false);
         stop.setOnClickListener(v->{clipVersion++;BridgeService.cancelCast();notice("已停止投送");});
         add(box,stop,6);
-        sheet("浅海鱼缸",box);
+        sheet("小丑鱼与灯笼鱼",box);
         send.performClick();
     }
     private void refreshMedia(boolean xiao){
@@ -436,6 +460,9 @@ private TextView boardVolume;
     private boolean scanning,connectAfterSelection;
     private final Runnable refresh=new Runnable() { public void run() {
         if (state==null) return;
+        int channel=BridgeService.takeTv();
+        if(channel>=0&&!isFinishing()&&!isDestroyed()&&getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))
+            tvDialog(channel,true);
         state.setText(BridgeService.status);
         stateHint.setText(BridgeService.running ? "保持蓝牙和手机网络开启，锁屏后仍可使用。" : "连接后，在 Passport 上按住 OK 说话。");
         connect.setVisibility(BridgeService.running ? View.GONE : View.VISIBLE);
@@ -536,7 +563,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.48",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.49",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -593,7 +620,7 @@ private TextView boardVolume;
         add(xiaoPanel,text("小智工具",17,INK,true),14);
         Button studyButton=button("学习卡 · 初中六科与软考高级",true);
         studyButton.setOnClickListener(v->studyMenu());add(xiaoPanel,studyButton,8);
-        Button fish=button("3D 鱼缸 · 浅海观察",false);
+        Button fish=button("3D 鱼缸 · 小丑鱼和灯笼鱼",false);
         fish.setOnClickListener(v->aquarium());add(xiaoPanel,fish,6);
         Button radio=button("网络直播 · 广播 / 电视",false);
         radio.setOnClickListener(v->radioDialog());add(xiaoPanel,radio,6);
@@ -926,7 +953,7 @@ private TextView boardVolume;
     }
     @Override protected void onSaveInstanceState(Bundle out){out.putBoolean("connect_after_selection",connectAfterSelection);super.onSaveInstanceState(out);}
     @Override public void onResume(){super.onResume();SpeechEngine.get(this).checkSystemVoice();tick.post(refresh);}
-    @Override public void onDestroy(){stopPhone("已停止");super.onDestroy();}
+    @Override public void onDestroy(){if(tvPlayer!=null)tvPlayer.dismiss();stopPhone("已停止");super.onDestroy();}
     @Override public void onPause(){tick.removeCallbacks(refresh);if(picker!=null)picker.dismiss();stopScan();super.onPause();}
 }
 

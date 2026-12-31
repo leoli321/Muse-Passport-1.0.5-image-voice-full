@@ -8,23 +8,28 @@ import java.util.*;
 /** Reef fish with a flexible spine, projected curved flanks and a transparent texture atlas. */
 final class ReefView extends View {
     private final Scene scene;
-    private static volatile Bitmap texture;
+    private static volatile Bitmap texture,pair;
     private static synchronized Bitmap atlas(Context context){
         if(texture==null)texture=BitmapFactory.decodeResource(context.getResources(),R.drawable.reef_atlas);
+        if(pair==null)pair=BitmapFactory.decodeResource(context.getResources(),R.drawable.reef_pair);
         return texture;
     }
     private long start=android.os.SystemClock.uptimeMillis(),paused;
     private boolean running=true;
-    ReefView(Context c){super(c);scene=new Scene(atlas(c));setContentDescription("珊瑚礁水族箱，轻触暂停或继续");setOnClickListener(v->toggle());}
+    ReefView(Context c){super(c);scene=new Scene(atlas(c),pair);setContentDescription("小丑鱼与灯笼鱼，轻触暂停或继续");setOnClickListener(v->toggle());}
     private double seconds(){return ((running?android.os.SystemClock.uptimeMillis():paused)-start)*.001;}
     void toggle(){long now=android.os.SystemClock.uptimeMillis();if(running)paused=now;else start+=now-paused;running=!running;invalidate();}
+    @Override protected void onMeasure(int w,int h){
+        int width=MeasureSpec.getSize(w);
+        setMeasuredDimension(width,resolveSize(Math.round(width*152f/240f),h));
+    }
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);scene.render(c,getWidth(),getHeight(),seconds());
         if(running&&isShown())postInvalidateDelayed(40);
     }
-    static byte[][] clip(Context context){return clip(atlas(context));}
-    static byte[][] clip(Bitmap atlas){
-        Scene r=new Scene(atlas);
+    static byte[][] clip(Context context){return clip(atlas(context),pair);}
+    static byte[][] clip(Bitmap atlas,Bitmap views){
+        Scene r=new Scene(atlas,views);
         Bitmap b=Bitmap.createBitmap(240,152,Bitmap.Config.ARGB_8888);
         Canvas c=new Canvas(b);
         byte[][] frames=new byte[72][];
@@ -42,9 +47,15 @@ final class ReefView extends View {
         final float[] mesh=new float[(U+1)*(V+1)*2];
         final Bitmap[] skins=new Bitmap[4];
         final Paint skin=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
-        Scene(Bitmap atlas){
+        final Bitmap[] front=new Bitmap[2];
+        Scene(Bitmap atlas,Bitmap views){
             int w=atlas.getWidth()/2,h=atlas.getHeight()/2;
-            for(int k=0;k<4;k++)skins[k]=Bitmap.createBitmap(atlas,(k%2)*w,(k/2)*h,w,h);
+            for(int k=2;k<4;k++)skins[k]=Bitmap.createBitmap(atlas,(k%2)*w,(k/2)*h,w,h);
+            // Transparent gutters separate the four views in the 1254 px atlas.
+            for(int k=0;k<2;k++){
+                skins[k]=Bitmap.createBitmap(views,0,k*605,680,605);
+                front[k]=Bitmap.createBitmap(views,680,k*605,574,605);
+            }
         }
         final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
         final Path path=new Path();
@@ -84,13 +95,13 @@ final class ReefView extends View {
                 // Phase modulation makes each stroke accelerate, then glide.
                 double phase=i<4?i*1.24:2.2+(i-4)*.35;
                 double a=tide+.18*sin(tide*2+phase)+.045*sin(tide*4+phase)+phase;
-                double rx=43+4*(i%2),rz=36+6*(i%3);
+                double rx=i<2?32:43+4*(i%2),rz=36+6*(i%3);
                 double[] f=school[i];
-                f[0]=(i%2==0?-42:46)+rx*sin(a);
-                f[1]=(i<2?-23:23)+5*sin(2*a+i)+3*sin(a);
+                f[0]=(i%2==0?-46:46)+rx*sin(a);
+                f[1]=(i<2?-17:31)+5*sin(2*a+i)+3*sin(a);
                 f[2]=rz*cos(a)+i*4;
                 f[3]=Math.atan2(rz*sin(a),rx*cos(a));
-                f[4]=i;f[5]=i==0?78:i==1?70:58;
+                f[4]=i;f[5]=i==0?96:i==1?87:48;
                 if(i>=4){
                     f[0]=85*sin(a);
                     f[1]=-7+(i-5)*14+8*sin(2*a+i*.24);
@@ -125,8 +136,36 @@ final class ReefView extends View {
             blend=blend*blend*(3-2*blend);
             double width=Math.hypot(dir,.275*toward);
             int alpha=(int)Math.min(255,246-f[2]*.65);
+            if(id<2 && toward>0 && Math.abs(dir)<.55){
+                double mix=Math.abs(dir)/.55;
+                mix=mix*mix*(3-2*mix);
+                if(mix>0)flank(c,f,t,id,Math.copySign(width,dir),toward,(int)(alpha*mix));
+                face(c,f,t,id,dir,(int)(alpha*(1-mix)));
+                return;
+            }
             flank(c,f,t,id,Math.copySign(width,dir),toward,(int)(alpha*(.5+.5*blend)));
             if(blend<1)flank(c,f,t,id,-Math.copySign(width,dir),toward,(int)(alpha*(.5-.5*blend)));
+        }
+        // The head projects in front of the gills. Each fin sweeps around its own joint.
+        void face(Canvas c,double[] f,double t,int id,double dir,int opacity){
+            double phase=t*Math.PI/6*(id==0?15:10);
+            double size=f[5]*(id==0?.66:.81);
+            int at=0;
+            for(int j=0;j<=V;j++){
+                double y=(double)j/V-.5;
+                for(int i=0;i<=U;i++){
+                    double x=(double)i/U-.5;
+                    double fin=Math.max(0,Math.abs(x)-.19);
+                    double swing=sin(phase+Math.signum(x)*.36);
+                    double z=-.24*Math.sqrt(Math.max(0,1-10*x*x-4*y*y))+fin*(.5+.35*swing);
+                    double k=310/(310+f[2]+size*z);
+                    double lateral=x-Math.signum(x)*fin*(.19+.18*swing)-z*dir;
+                    mesh[at++]=(float)(120+k*(f[0]+size*lateral));
+                    mesh[at++]=(float)(74+k*(f[1]+size*(y+fin*.11*cos(phase))));
+                }
+            }
+            skin.setAlpha(opacity);
+            c.drawBitmapMesh(front[id],U,V,mesh,0,null,0,skin);
         }
         void flank(Canvas c,double[] f,double t,int id,double dir,double toward,int opacity){
             int at=0;
@@ -146,14 +185,14 @@ final class ReefView extends View {
                     double side=spine-Math.copySign(.075*curve,dir);
                     double wx=f[0]+size*(along*dir+side*toward);
                     double wz=f[2]+size*(side*dir-along*toward);
-                    double wy=f[1]+size*(v+along*pitch+.036*flex*flex*sin(beat+u*5+.8));
+                    double wy=f[1]+size*(v*(id<2?.89:1)+along*pitch+.036*flex*flex*sin(beat+u*5+.8));
                     double k=310/(310+wz);
                     mesh[at++]=(float)(120+k*wx);
                     mesh[at++]=(float)(74+k*wy);
                 }
             }
             skin.setAlpha(opacity);
-            c.drawBitmapMesh(skins[id%4],U,V,mesh,0,null,0,skin);
+            c.drawBitmapMesh(skins[id<4?id:2+id%2],U,V,mesh,0,null,0,skin);
         }
     }
 }

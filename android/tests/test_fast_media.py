@@ -36,6 +36,18 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(c._finish(turn), 9 if normal in ("missing","promise") else 2)
         return turn
 
+    async def test_tv_voice_queues_live_player_not_still(self):
+        from xz_companion import TV_NAMES
+        self.device.xiaoPlayTv = Mock(return_value=True)
+        self.device.xiaoTvFrame = Mock()
+        for command, name in (("播放凤凰卫视", "凤凰卫视香港台"), ("打开凤凰台直播投送到板子", "凤凰卫视香港台"),
+                              ("播放CNA新闻", "新加坡 CNA 新闻"), ("播放NHK", "NHK WORLD-JAPAN"),
+                              ("打开央视综合频道", "CCTV-1 综合")):
+            self.device.xiaoPlayTv.reset_mock()
+            await self.ask(command)
+            self.device.xiaoPlayTv.assert_called_once_with(TV_NAMES.index(name))
+        self.device.xiaoTvFrame.assert_not_called()
+
     def test_direct_international_channels(self):
         from xz_companion import _tv_request, TV_NAMES
         for command, label in (("打开凤凰香港台","凤凰卫视香港台"),("看CNA新闻","新加坡 CNA 新闻"),
