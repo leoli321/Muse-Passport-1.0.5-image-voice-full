@@ -505,7 +505,7 @@ public final class BridgeService extends Service {
         final String label;
         Cast(long id,byte[][] data,boolean fish,byte[] stream,int bytes){
             token=id;frames=data;reef=fish;live=stream;
-            label=stream!=null?"直播 · 192×128":(fish?"鱼缸 · 240×152":"视频 · 192×128")
+            label=stream!=null?"视频 · 192×128":(fish?"鱼缸 · 240×152":"视频 · 192×128")
                     +" · "+data.length+" 帧 · "+((bytes+1023)/1024)+" KB";
         }
     }
@@ -565,7 +565,8 @@ public final class BridgeService extends Service {
         synchronized(BridgeService.class){
             if(cast!=null&&cast.token==id){
                 cast.activity=android.os.SystemClock.elapsedRealtime();
-                castInfo=cast.label+(legacy?" · 逐图模式":" · 连续模式")+" · 已响应 "+done+" 帧";
+                String size=cast.live==null?"":" · "+cast.live.length+" B";
+                castInfo=cast.label+size+(legacy?" · 逐图模式":" · 连续模式")+" · 已响应 "+done+" 帧";
             }
         }
     }

@@ -7,16 +7,24 @@ import okhttp3.*;
 
 /** Curated public radio streams for phone playback and Passport casting. */
 final class XiaoRadio {
-    static final String[] NAMES={"新闻广播 · 中国之声","财经广播 · 经济之声","音乐广播 · 音乐之声","经典音乐广播"};
-    static final String[] SHORT={"中国之声","经济之声","音乐之声","经典音乐广播"};
+    static final String[] NAMES={"新闻广播 · 中国之声","财经广播 · 经济之声","音乐广播 · 音乐之声","经典音乐广播","文艺之声", "中国乡村之声", "湾区之声", "香港之声", "民族之声", "中国交通广播", "中华之声", "神州之声"};
+    static final String[] SHORT={"中国之声","经济之声","音乐之声","经典音乐广播","文艺之声", "中国乡村之声", "湾区之声", "香港之声", "民族之声", "中国交通广播", "中华之声", "神州之声"};
     static final String[] LIVE={
         "https://ngcdn001.cnr.cn/live/zgzs/index.m3u8",
         "https://ngcdn002.cnr.cn/live/jjzs/index.m3u8",
         "https://ngcdn001.cnr.cn/live/yyzs/index.m3u8",
-        "https://ngcdn001.cnr.cn/live/dszs/index.m3u8"
+        "https://ngcdn001.cnr.cn/live/dszs/index.m3u8",
+        "https://ngcdn010.cnr.cn/live/wyzs/index.m3u8",
+        "https://ngcdn017.cnr.cn/live/xczs/index.m3u8",
+        "https://ngcdn007.cnr.cn/live/hxzs/index.m3u8",
+        "https://ngcdn008.cnr.cn/live/xgzs/index.m3u8",
+        "https://ngcdn009.cnr.cn/live/mzzs/index.m3u8",
+        "https://ngcdn016.cnr.cn/live/gsgljtgb/index.m3u8",
+        "https://ngcdn005.cnr.cn/live/zhzs/index.m3u8",
+        "https://ngcdn006.cnr.cn/live/szzs/index.m3u8"
     };
     static final int COUNT=LIVE.length;
-    static final String[] ALIASES={"中国之声","新闻广播","经济之声","财经广播","音乐之声","音乐广播","经典音乐广播","经典音乐"};
+    static final String[] ALIASES={"中国之声","新闻广播","经济之声","财经广播","音乐之声","音乐广播","经典音乐广播","经典音乐","文艺之声", "中国乡村之声", "湾区之声", "香港之声", "民族之声", "中国交通广播", "中华之声", "神州之声"};
     static int parse(String url){
         if(url==null || !url.startsWith("radio:"))return -1;
         try{
@@ -26,6 +34,7 @@ final class XiaoRadio {
     }
     static int match(String text){
         if(text==null)return -1;
+        for(int i=4;i<COUNT;i++)if(text.contains(SHORT[i]))return i;
         if(text.contains("经典音乐") || text.contains("经典广播"))return 3;
         if(text.contains("音乐之声") || text.contains("音乐广播"))return 2;
         if(text.contains("经济之声") || text.contains("财经广播"))return 1;

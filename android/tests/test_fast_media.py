@@ -36,6 +36,23 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(c._finish(turn), 9 if normal in ("missing","promise") else 2)
         return turn
 
+    def test_direct_international_channels(self):
+        from xz_companion import _tv_request, TV_NAMES
+        for command, label in (("打开凤凰香港台","凤凰卫视香港台"),("看CNA新闻","新加坡 CNA 新闻"),
+                               ("播放CNA纪录","CNA 纪录频道"),("打开NHK","NHK WORLD-JAPAN")):
+            channel = _tv_request(command)
+            self.assertGreaterEqual(channel, 0)
+            self.assertEqual(TV_NAMES[channel], label)
+        self.assertEqual(_tv_request("介绍一下NHK"), -1)
+
+    async def test_extra_station_names_and_wraparound(self):
+        names = ("文艺之声", "中国乡村之声", "湾区之声", "香港之声", "民族之声", "中国交通广播", "中华之声", "神州之声")
+        for index, name in enumerate(names, 4):
+            turn = await self.ask("播放" + name)
+            self.assertEqual(self.client.speech_audio(turn["note_id"]), "radio:" + str(index))
+            self.assertEqual(self.client._radio_index("换台", index - 1), index)
+        self.assertEqual(self.client._radio_index("换台", 11), 0)
+
     async def test_station_voice_and_no_music_hijack(self):
         for phrase,index in (("小智，打开收音机。",0),("播放经济之声",1),("听中国之声",0),("播放广播中国之声。",0),("打开收音机，经济之声",1),("播放经济之声广播",1)):
             turn=await self.ask(phrase)
@@ -82,11 +99,18 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
     async def test_transcript_before_reply_and_no_false_playback(self):
         self.device.xiaoLocalTrack = Mock(return_value="")
         job = asyncio.create_task(self.ask("简单发一个音乐吧。", "promise"))
-        await asyncio.sleep(.25)
         def row(cursor):
             return json.loads(self.client.history_page("/chat/history?after_seq="+str(cursor)))["result"]["chat_events"][0]
+        # Wait for STT, but require it to arrive before playback finishes.
+        async def first_row():
+            while not job.done():
+                try:
+                    return row(1)
+                except IndexError:
+                    await asyncio.sleep(.01)
+            self.fail("Reply completed before the transcript was visible")
+        sent = await asyncio.wait_for(first_row(), 2)
         self.assertFalse(job.done())
-        sent = row(1)
         self.assertEqual(sent["event_name"], "message.user")
         self.assertEqual(sent["display_text"], "简单发一个音乐吧。")
         turn = await job

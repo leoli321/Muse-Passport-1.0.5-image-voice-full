@@ -49,7 +49,7 @@ final class ReefView extends View {
         final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
         final Path path=new Path();
         final Shader water=new LinearGradient(0,0,0,152,new int[]{0xff40a6b0,0xff096a83,0xff033854,0xff031d30},null,Shader.TileMode.CLAMP);
-        final double[][] school=new double[4][6];
+        final double[][] school=new double[7][6];
         final Random seed=new Random();
         static double sin(double v){return Math.sin(v);}
         static double cos(double v){return Math.cos(v);}
@@ -81,7 +81,9 @@ final class ReefView extends View {
                 oval(c,x,y,r,r,0x5582ebfe);oval(c,x-.35*r,y-.45*r,r*.28,r*.22,0xaaefffff);
             }
             for(int i=0;i<school.length;i++){
-                double a=tide+.12*sin(tide*2+i)+i*1.24;
+                // Phase modulation makes each stroke accelerate, then glide.
+                double phase=i<4?i*1.24:2.2+(i-4)*.35;
+                double a=tide+.18*sin(tide*2+phase)+.045*sin(tide*4+phase)+phase;
                 double rx=43+4*(i%2),rz=36+6*(i%3);
                 double[] f=school[i];
                 f[0]=(i%2==0?-42:46)+rx*sin(a);
@@ -89,6 +91,13 @@ final class ReefView extends View {
                 f[2]=rz*cos(a)+i*4;
                 f[3]=Math.atan2(rz*sin(a),rx*cos(a));
                 f[4]=i;f[5]=i==0?78:i==1?70:58;
+                if(i>=4){
+                    f[0]=85*sin(a);
+                    f[1]=-7+(i-5)*14+8*sin(2*a+i*.24);
+                    f[2]=89+38*cos(a)+6*(i-4);
+                    f[3]=Math.atan2(38*sin(a),85*cos(a));
+                    f[5]=36-(i-4)*3;
+                }
             }
             Arrays.sort(school,(a,b)->Double.compare(b[2],a[2]));
             for(double[] fish:school)drawFish(c,fish,t);
@@ -107,12 +116,23 @@ final class ReefView extends View {
             c.restore();
         }
         void drawFish(Canvas c,double[] f,double t){
-            int id=(int)f[4],at=0;
+            int id=(int)f[4];
             double heading=f[3],dir=cos(heading),toward=sin(heading);
             // A body has width even when the fish turns toward the camera.
             // Project its elliptical cross-section instead of collapsing to a line.
-            dir=Math.copySign(Math.hypot(dir,.38*toward),dir);
-            double size=f[5],beat=Math.PI*t/6*(12+id)+id*1.7;
+            // Crossfade the two projected flanks at head-on turns.
+            double blend=Math.min(1,Math.abs(dir)/.29);
+            blend=blend*blend*(3-2*blend);
+            double width=Math.hypot(dir,.275*toward);
+            int alpha=(int)Math.min(255,246-f[2]*.65);
+            flank(c,f,t,id,Math.copySign(width,dir),toward,(int)(alpha*(.5+.5*blend)));
+            if(blend<1)flank(c,f,t,id,-Math.copySign(width,dir),toward,(int)(alpha*(.5-.5*blend)));
+        }
+        void flank(Canvas c,double[] f,double t,int id,double dir,double toward,int opacity){
+            int at=0;
+            double cycle=Math.PI*t/6;
+            double effort=.5+.5*cos(2*cycle+id*1.24);
+            double size=f[5],beat=cycle*(12+id)+id*1.7+.8*sin(2*cycle+id*1.24);
             double pitch=.095*cos(t*Math.PI/3+id);
             // A travelling bend grows toward the tail. Project the visible
             // surface of an elliptical cross section at each spine station.
@@ -121,7 +141,7 @@ final class ReefView extends View {
                 for(int i=0;i<=U;i++){
                     double u=(double)i/U,along=u-.5;
                     double flex=Math.max(0,.78-u);
-                    double spine=.20*flex*flex*sin(beat+u*5);
+                    double spine=(.11+.14*effort)*flex*flex*sin(beat+u*5);
                     double curve=Math.sqrt(Math.max(0,1-4*along*along-4*v*v));
                     double side=spine-Math.copySign(.075*curve,dir);
                     double wx=f[0]+size*(along*dir+side*toward);
@@ -132,8 +152,8 @@ final class ReefView extends View {
                     mesh[at++]=(float)(74+k*wy);
                 }
             }
-            skin.setAlpha((int)Math.min(255,246-f[2]*.53));
-            c.drawBitmapMesh(skins[id],U,V,mesh,0,null,0,skin);
+            skin.setAlpha(opacity);
+            c.drawBitmapMesh(skins[id%4],U,V,mesh,0,null,0,skin);
         }
     }
 }

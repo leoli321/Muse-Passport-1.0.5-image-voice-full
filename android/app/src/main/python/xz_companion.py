@@ -31,14 +31,21 @@ SITES = (
     "https://api.xiaozhi.me/xiaozhi/ota/",
 )
 APP_VERSION = "1.0.5"
-DEFAULT_CLIENT_VERSION = "1.0.47"
+DEFAULT_CLIENT_VERSION = "1.0.48"
 HELLO_TIMEOUT = 8
 MAX_SAMPLES = 16000 * 30
 SEARCH_UA = ("Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36")
 
 
+EXTRA_STATIONS = ("文艺之声", "中国乡村之声", "湾区之声", "香港之声", "民族之声", "中国交通广播", "中华之声", "神州之声")
+RADIO_COUNT = 4 + len(EXTRA_STATIONS)
+
+
 def _station_of(text):
+    for index, name in enumerate(EXTRA_STATIONS, 4):
+        if name in text:
+            return index
     if "经典音乐" in text or "经典广播" in text:
         return 3
     if "音乐之声" in text or "音乐广播" in text:
@@ -50,7 +57,7 @@ def _station_of(text):
     return 0
 
 
-TV_NAMES = ("CCTV-1 综合", "CCTV-2 财经", "CCTV-3 综艺", "CCTV-4 中文国际", "CCTV-5 体育", "CCTV-5+ 体育赛事", "CCTV-6 电影", "CCTV-7 国防军事", "CCTV-8 电视剧", "CCTV-9 纪录", "CCTV-10 科教", "CCTV-11 戏曲", "CCTV-12 社会与法", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-15 音乐", "CCTV-16 奥林匹克", "CCTV-17 农业农村", "北京卫视", "湖南卫视", "浙江卫视", "东方卫视", "江苏卫视", "安徽卫视", "山东卫视", "湖北卫视", "广东卫视", "深圳卫视", "四川卫视", "河南卫视", "江西卫视", "天津卫视", "重庆卫视", "东南卫视", "黑龙江卫视", "辽宁卫视", "吉林卫视", "河北卫视", "山西卫视", "陕西卫视", "甘肃卫视", "贵州卫视", "云南卫视", "广西卫视", "海南卫视", "宁夏卫视", "青海卫视", "新疆卫视", "西藏卫视", "内蒙古卫视", "兵团卫视", "延边卫视", "金鹰卡通")
+TV_NAMES = ("CCTV-1 综合", "CCTV-2 财经", "CCTV-3 综艺", "CCTV-4 中文国际", "CCTV-5 体育", "CCTV-5+ 体育赛事", "CCTV-6 电影", "CCTV-7 国防军事", "CCTV-8 电视剧", "CCTV-9 纪录", "CCTV-10 科教", "CCTV-11 戏曲", "CCTV-12 社会与法", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-15 音乐", "CCTV-16 奥林匹克", "CCTV-17 农业农村", "北京卫视", "湖南卫视", "浙江卫视", "东方卫视", "江苏卫视", "安徽卫视", "山东卫视", "湖北卫视", "广东卫视", "深圳卫视", "四川卫视", "河南卫视", "江西卫视", "天津卫视", "重庆卫视", "东南卫视", "黑龙江卫视", "辽宁卫视", "吉林卫视", "河北卫视", "山西卫视", "陕西卫视", "甘肃卫视", "贵州卫视", "云南卫视", "广西卫视", "海南卫视", "宁夏卫视", "青海卫视", "新疆卫视", "西藏卫视", "内蒙古卫视", "兵团卫视", "延边卫视", "金鹰卡通", "凤凰卫视香港台", "新加坡 CNA 新闻", "CNA 纪录频道", "NHK WORLD-JAPAN")
 
 _TV_SATELLITE = ("北京","湖南","浙江","东方","江苏","安徽","山东","湖北","广东","深圳","四川","河南","江西","天津","重庆","东南","黑龙江","辽宁","吉林","河北","山西","陕西","甘肃","贵州","云南","广西","海南","宁夏","青海","新疆","西藏","内蒙古","兵团","延边")
 _TV_CN = ("一","二","三","四","五","六","七","八","九","十","十一","十二","十三","十四","十五","十六","十七")
@@ -79,6 +86,14 @@ def _tv_number(number, plus=False):
 
 def _tv_channel(text):
     t = (text or "").upper().replace(" ", "").replace("　", "")
+    for aliases, name in (
+        (("凤凰卫视香港台","凤凰香港台","鳳凰衛視香港台"),"凤凰卫视香港台"),
+        (("CNA","新加坡CNA新闻","CNA新闻"),"新加坡 CNA 新闻"),
+        (("CNA纪录","CNA纪录频道"),"CNA 纪录频道"),
+        (("NHK","NHKWORLD","NHKWORLD-JAPAN"),"NHK WORLD-JAPAN"),
+    ):
+        if t in aliases:
+            return TV_NAMES.index(name)
     if "5+" in t or "五加" in t or "体育赛事" in t:
         i = _tv_number(5, True)
         if i >= 0:
@@ -928,8 +943,8 @@ class XiaoClient:
                 turn["local_jpeg"] = turn["clip"][0]
         if not turn.get("local_jpeg") and hasattr(self.callbacks, "takeXiaoTrack"):
             track = self.callbacks.takeXiaoTrack()
-            if track and re.fullmatch(r"radio:[0-3]", str(track)):
-                turn["radio"] = int(str(track)[-1])
+            if track and re.fullmatch(r"radio:[0-9]{1,2}", str(track)) and int(str(track)[6:]) < RADIO_COUNT:
+                turn["radio"] = int(str(track)[6:])
             elif track and str(track).startswith("study:") and 6 < len(str(track)) <= 600:
                 turn["study"] = str(track)[6:]
             elif track and re.fullmatch(r"[a-f0-9-]{36}", str(track)):
@@ -1111,9 +1126,9 @@ class XiaoClient:
         return None
 
     def _publish_radio(self, turn, transcript, index):
-        self.radio_station = 0 if index not in range(4) else index
+        self.radio_station = 0 if index not in range(RADIO_COUNT) else index
         turn["media"] = {"audio": "radio:" + str(self.radio_station)}
-        labels = ("新闻广播 · 中国之声", "财经广播 · 经济之声", "音乐广播 · 音乐之声", "经典音乐广播")
+        labels = ("新闻广播 · 中国之声", "财经广播 · 经济之声", "音乐广播 · 音乐之声", "经典音乐广播") + EXTRA_STATIONS
         self._publish(turn, transcript, "网络广播 · " + labels[self.radio_station])
         note = turn["note_id"]
         self.reply_texts[note] = self.reply_texts[note+"-r"] = "电台暂时无法播放，请稍后重试。"
@@ -1122,11 +1137,11 @@ class XiaoClient:
     def _radio_index(text, current=None):
         text = re.sub(r"^(?:小智[，, ]*)?(?:请)?(?:帮我|给我)?", "", text.strip(" ，。！？!?"))
         if re.fullmatch(r"(?:换|切|换一下|切一下|切换|换一个|换个|下一|下个)?(?:台|频道|电台|广播)", text):
-            cur = 0 if current not in (0, 1, 2, 3) else current
-            return (cur + 1) % 4
+            cur = 0 if current not in range(RADIO_COUNT) else current
+            return (cur + 1) % RADIO_COUNT
         words = r"(?:播放|收听|打开|听|我想听|切到|换到|放|来点|来个|来段|来一段|开启)"
         tail = r"(?:吧|一下)?"
-        stations = r"(?:中国之声|新闻广播|经济之声|财经广播|音乐之声|音乐广播|经典音乐广播|经典音乐)"
+        stations = r"(?:中国之声|新闻广播|经济之声|财经广播|音乐之声|音乐广播|经典音乐广播|经典音乐|" + "|".join(EXTRA_STATIONS) + ")"
         radio = r"(?:网络)?(?:收音机|广播|电台)"
         if re.fullmatch(words + r"(?:一下)?" + radio + r"(?:[，,、 ]*" + stations + r")?" + tail, text):
             return _station_of(text)
