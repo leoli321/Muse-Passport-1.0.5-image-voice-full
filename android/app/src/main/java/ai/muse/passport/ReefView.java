@@ -4,43 +4,52 @@ import android.content.Context;
 import android.graphics.*;
 import android.view.View;
 import java.util.*;
-import java.io.ByteArrayOutputStream;
 
-/** A small perspective scene. The fish are animated ellipsoid meshes with articulated fins. */
+/** Reef fish with a flexible spine, projected curved flanks and a transparent texture atlas. */
 final class ReefView extends View {
-    private final Scene scene=new Scene();
+    private final Scene scene;
+    private static volatile Bitmap texture;
+    private static synchronized Bitmap atlas(Context context){
+        if(texture==null)texture=BitmapFactory.decodeResource(context.getResources(),R.drawable.reef_atlas);
+        return texture;
+    }
     private long start=android.os.SystemClock.uptimeMillis(),paused;
     private boolean running=true;
-    ReefView(Context c){super(c);setContentDescription("珊瑚礁水族箱，轻触暂停或继续");setOnClickListener(v->toggle());}
+    ReefView(Context c){super(c);scene=new Scene(atlas(c));setContentDescription("珊瑚礁水族箱，轻触暂停或继续");setOnClickListener(v->toggle());}
     private double seconds(){return ((running?android.os.SystemClock.uptimeMillis():paused)-start)*.001;}
     void toggle(){long now=android.os.SystemClock.uptimeMillis();if(running)paused=now;else start+=now-paused;running=!running;invalidate();}
     @Override protected void onDraw(Canvas c){
         super.onDraw(c);scene.render(c,getWidth(),getHeight(),seconds());
         if(running&&isShown())postInvalidateDelayed(40);
     }
-    static byte[][] clip(){
-        Scene r=new Scene();
+    static byte[][] clip(Context context){return clip(atlas(context));}
+    static byte[][] clip(Bitmap atlas){
+        Scene r=new Scene(atlas);
         Bitmap b=Bitmap.createBitmap(240,152,Bitmap.Config.ARGB_8888);
         Canvas c=new Canvas(b);
-        byte[][] frames=new byte[10][];
+        byte[][] frames=new byte[72][];
         try{
             for(int i=0;i<frames.length;i++){
-                r.render(c,240,152,i*.4);
-                ByteArrayOutputStream out=new ByteArrayOutputStream();
-                if(!b.compress(Bitmap.CompressFormat.JPEG,74,out))throw new IllegalStateException();
-                frames[i]=out.toByteArray();
+                r.render(c,240,152,i*12.0/frames.length);
+                frames[i]=ClipFrames.reef(b);
+                if(frames[i]==null)throw new IllegalStateException("JPEG exceeds frame budget");
             }
             return frames;
         }finally{b.recycle();}
     }
     static final class Scene {
+        static final int U=24,V=12;
+        final float[] mesh=new float[(U+1)*(V+1)*2];
+        final Bitmap[] skins=new Bitmap[4];
+        final Paint skin=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+        Scene(Bitmap atlas){
+            int w=atlas.getWidth()/2,h=atlas.getHeight()/2;
+            for(int k=0;k<4;k++)skins[k]=Bitmap.createBitmap(atlas,(k%2)*w,(k/2)*h,w,h);
+        }
         final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
         final Path path=new Path();
-        final Shader water=new LinearGradient(0,0,0,152,new int[]{0xff139ba6,0xff006787,0xff042d50,0xff061b33},null,Shader.TileMode.CLAMP);
-        final int[] colors={0xffff9835,0xff59e8df,0xffffd75a,0xfffc7769,0xff86b7ff,0xffffb528,0xff66e4dd,0xffff8fb3,0xff9be86e};
-        final double[][] school=new double[9][6];
-        final double[][] vertices=new double[99][3];
-        final double[][] faces=new double[80][6];
+        final Shader water=new LinearGradient(0,0,0,152,new int[]{0xff40a6b0,0xff096a83,0xff033854,0xff031d30},null,Shader.TileMode.CLAMP);
+        final double[][] school=new double[4][6];
         final Random seed=new Random();
         static double sin(double v){return Math.sin(v);}
         static double cos(double v){return Math.cos(v);}
@@ -55,31 +64,31 @@ final class ReefView extends View {
         void render(Canvas c,int width,int height,double t){
             c.save();c.scale(width/240f,height/152f);p.setShader(water);c.drawRect(0,0,240,152,p);p.setShader(null);
             seed.setSeed(3785);
+            double tide=Math.PI*t/6;
             for(int i=-2;i<10;i++){
-                double x=26*i+4*sin(t*.6+i);
+                double x=26*i+4*sin(tide+i);
                 poly(c,0x0df1ffff,x,0,x+6,0,x-33,135,x-60,135);
             }
             for(int i=0;i<64;i++){
-                double x=seed.nextDouble()*240,y=seed.nextDouble()*11+sin(t*1.1+i);
+                double x=seed.nextDouble()*240,y=seed.nextDouble()*11+sin(tide+i);
                 oval(c,x,y,seed.nextDouble()*13+2,.38,0x449affe9);
             }
             for(int i=0;i<10;i++)oval(c,26*i,149+10*sin(i*2.5),36,22,0xff073a4a);
             for(int i=0;i<43;i++){
-                double x=(seed.nextDouble()*240+3*sin(t*.5+i)+240)%240;
-                double y=145-((t*(5+i%7)+i*17)%145);
+                double x=(seed.nextDouble()*240+3*sin(tide+i)+240)%240;
+                double y=145-((t*(145./12)+i*17)%145);
                 double r=i%5==0?1.55:.52;
                 oval(c,x,y,r,r,0x5582ebfe);oval(c,x-.35*r,y-.45*r,r*.28,r*.22,0xaaefffff);
             }
-            for(int i=0;i<9;i++){
-                double speed=.24+(i%4)*.07,depth=(i*37)%3;
-                double a=t*speed+i*1.31;
-                double rx=74+(i*13)%40,rz=48+(i*17)%30;
-                double x=Math.sin(i*2.1)*22+rx*sin(a)+4*sin(a*5+i);
-                double z=Math.cos(i*1.7)*16+rz*cos(a);
-                double y=-26+i*7+6*sin(a*1.9+i)+depth*2;
-                double dx=rx*cos(a),dz=-rz*sin(a);
-                double[] f=school[i];f[0]=x;f[1]=y;f[2]=z;
-                f[3]=Math.atan2(-dz,dx)+.14*sin(t*2.4+i);f[4]=i;f[5]=i%3==0?1.18:.8;
+            for(int i=0;i<school.length;i++){
+                double a=tide+.12*sin(tide*2+i)+i*1.24;
+                double rx=43+4*(i%2),rz=36+6*(i%3);
+                double[] f=school[i];
+                f[0]=(i%2==0?-42:46)+rx*sin(a);
+                f[1]=(i<2?-23:23)+5*sin(2*a+i)+3*sin(a);
+                f[2]=rz*cos(a)+i*4;
+                f[3]=Math.atan2(rz*sin(a),rx*cos(a));
+                f[4]=i;f[5]=i==0?78:i==1?70:58;
             }
             Arrays.sort(school,(a,b)->Double.compare(b[2],a[2]));
             for(double[] fish:school)drawFish(c,fish,t);
@@ -89,7 +98,7 @@ final class ReefView extends View {
             }
             for(int i=0;i<32;i++){
                 double x=i<16?seed.nextInt(49):190+seed.nextInt(58),h=14+seed.nextInt(51);
-                double sway=6*sin(t*1.35+i)+7*cos(i);
+                double sway=6*sin(tide+i)+7*cos(i);
                 path.rewind();path.moveTo((float)x,154);
                 path.cubicTo((float)(x-8),135,(float)(x+sway-6),(float)(160-h),(float)(x+sway),(float)(150-h));
                 path.cubicTo((float)(x+sway-2),(float)(164-h),(float)(x+8),139,(float)(x+1),154);
@@ -97,50 +106,34 @@ final class ReefView extends View {
             }
             c.restore();
         }
-        double x,y,z,yaw,scale,phase;
-        void point(double[] out,double l,double h,double w){
-            double wx=x+scale*(l*cos(yaw)+w*sin(yaw));
-            double wz=z+scale*(w*cos(yaw)-l*sin(yaw));
-            double k=305/(305+wz);
-            out[0]=120+k*wx;out[1]=74+k*(y+scale*h);out[2]=wz;
-        }
-        int tint(int col,double factor){
-            return Color.rgb((int)Math.min(255,Color.red(col)*factor),(int)Math.min(255,Color.green(col)*factor),(int)Math.min(255,Color.blue(col)*factor));
-        }
         void drawFish(Canvas c,double[] f,double t){
-            x=f[0];y=f[1];z=f[2];yaw=f[3];scale=f[5];phase=t*(5.5+(f[4]%3)*1.6)+f[4];
-            int col=colors[(int)f[4]];
-            double[] a=vertices[90],b=vertices[91],d=vertices[92],e=vertices[93];
-            point(a,-10,0,0);point(b,-19,-7,4*sin(phase));point(d,-17,0,3*sin(phase));point(e,-19,7,4*sin(phase));
-            poly(c,tint(col,.87),a[0],a[1],b[0],b[1],d[0],d[1],e[0],e[1]);
-            point(a,2,-5,0);point(b,-5,-10,0);point(d,-8,-2,0);
-            poly(c,tint(col,.78),a[0],a[1],b[0],b[1],d[0],d[1]);
-            for(int i=0;i<=8;i++){
-                double v=Math.PI*(i/8.-.5),r=cos(v);
-                for(int j=0;j<10;j++){
-                    double u=Math.PI*j/5;
-                    point(vertices[i*10+j],12*sin(v),6*r*cos(u),3.6*r*sin(u)+Math.max(0,4-i)*.34*sin(phase+.3*i));
+            int id=(int)f[4],at=0;
+            double heading=f[3],dir=cos(heading),toward=sin(heading);
+            // A body has width even when the fish turns toward the camera.
+            // Project its elliptical cross-section instead of collapsing to a line.
+            dir=Math.copySign(Math.hypot(dir,.38*toward),dir);
+            double size=f[5],beat=Math.PI*t/6*(12+id)+id*1.7;
+            double pitch=.095*cos(t*Math.PI/3+id);
+            // A travelling bend grows toward the tail. Project the visible
+            // surface of an elliptical cross section at each spine station.
+            for(int j=0;j<=V;j++){
+                double v=(double)j/V-.5;
+                for(int i=0;i<=U;i++){
+                    double u=(double)i/U,along=u-.5;
+                    double flex=Math.max(0,.78-u);
+                    double spine=.20*flex*flex*sin(beat+u*5);
+                    double curve=Math.sqrt(Math.max(0,1-4*along*along-4*v*v));
+                    double side=spine-Math.copySign(.075*curve,dir);
+                    double wx=f[0]+size*(along*dir+side*toward);
+                    double wz=f[2]+size*(side*dir-along*toward);
+                    double wy=f[1]+size*(v+along*pitch+.036*flex*flex*sin(beat+u*5+.8));
+                    double k=310/(310+wz);
+                    mesh[at++]=(float)(120+k*wx);
+                    mesh[at++]=(float)(74+k*wy);
                 }
             }
-            for(int i=0;i<80;i++){
-                int j=i%10, k=i/10;
-                double[] face=faces[i];int next=i+(j==9?-9:1);
-                face[0]=i;face[1]=next;face[2]=next+10;face[3]=i+10;
-                face[4]=vertices[i][2]+vertices[next][2]+vertices[next+10][2]+vertices[i+10][2];
-                int pigment=((int)f[4]%3==0&&(k==2||k==5))?0xfffef1cd:col;
-                face[5]=tint(pigment,(.85-.24*cos((j+.5)*Math.PI/5))*(1-.0017*z));
-            }
-            Arrays.sort(faces,(l,r)->Double.compare(r[4],l[4]));
-            for(double[] face:faces){
-                path.rewind();
-                for(int n=0;n<4;n++){double[] v=vertices[(int)face[n]];if(n==0)path.moveTo((float)v[0],(float)v[1]);else path.lineTo((float)v[0],(float)v[1]);}
-                path.close();p.setColor((int)face[5]);p.setStyle(Paint.Style.FILL_AND_STROKE);p.setStrokeWidth(.32f);c.drawPath(path,p);p.setStyle(Paint.Style.FILL);
-            }
-            double side=cos(yaw)>0?-1:1;
-            if(Math.abs(cos(yaw))>.28||sin(yaw)>0){
-                point(a,8,-1.3,side*2.8);double q=scale*305/(305+a[2]);
-                oval(c,a[0],a[1],1.5*q,1.5*q,0xfffff4cd);oval(c,a[0],a[1],q,q,0xff081a28);oval(c,a[0]+.2*q,a[1]-.35*q,.34*q,.34*q,Color.WHITE);
-            }
+            skin.setAlpha((int)Math.min(255,246-f[2]*.53));
+            c.drawBitmapMesh(skins[id],U,V,mesh,0,null,0,skin);
         }
     }
 }

@@ -46,6 +46,8 @@ static const char *TAG = "passport_image";
 #define IMG_BAND_ROWS   16              /* one row of 16x16 MCUs */
 #define IMG_CHUNK       1536            /* fits the phone's 1800-byte response frame */
 #define IMG_TRIES       3
+#define MOTION_MAX      6144   /* compressed bytes, never a full RGB framebuffer */
+#define MOTION_MIN_US   125000 /* cap at 8 fps, transport time counts toward this */
 #define FIRST_CHUNK_US  (45LL * 1000000)   /* the phone is still downloading */
 #define NEXT_CHUNK_US   (10LL * 1000000)
 #define NOP_CMD         0x00
@@ -59,6 +61,7 @@ typedef struct {
     bool last;                  /* chunk is the end of the JPEG */
     bool entered;               /* the reply area is ours */
     int x0, y0, w, h;
+    uint8_t *jpeg;              /* optional staging area for motion frames */
     uint8_t chunk[IMG_CHUNK];
     uint8_t pool[IMG_POOL] __attribute__((aligned(4)));
     uint16_t band[IMG_BAND_ROWS * AREA_W];   /* RGB565, high byte first */
@@ -104,7 +107,7 @@ static void on_chunk(void *ctx, int status, const uint8_t *data, size_t len, boo
 
 static bool next_chunk(draw_t *d)
 {
-    char path[80];
+    char path[104];
     snprintf(path, sizeof(path), "/passport/image?id=%" PRIu64 "&off=%" PRIu32 "&n=%d", d->seq, d->offset, IMG_CHUNK);
     if (d->frame) {
         size_t used = strlen(path);
@@ -118,7 +121,7 @@ static bool next_chunk(draw_t *d)
     s_img.done = false;
     portEXIT_CRITICAL(&s_lock);
 
-    int64_t deadline = esp_timer_get_time() + (d->offset ? NEXT_CHUNK_US : FIRST_CHUNK_US);
+    int64_t deadline = esp_timer_get_time() + (d->jpeg ? 2500000LL : (d->offset ? NEXT_CHUNK_US : FIRST_CHUNK_US));
     int64_t stream = muse_link_req_open("GET", path, NULL, true, on_chunk, (void *)(uintptr_t)nonce);
     bool done = false;
     while (stream && !done && current_gen() == d->gen && esp_timer_get_time() < deadline) {
@@ -149,6 +152,13 @@ static bool next_chunk(draw_t *d)
 static UINT jpeg_in(JDEC *jd, BYTE *buf, UINT len)
 {
     draw_t *d = jd->device;
+    if (d->jpeg) {
+        UINT n = d->offset - d->used;
+        if (n > len) n = len;
+        if (buf) memcpy(buf, d->jpeg + d->used, n);
+        d->used += n;
+        return n;
+    }
     UINT got = 0;
     while (got < len) {
         if (d->used == d->have && (d->last || !next_chunk(d))) break;
@@ -217,6 +227,22 @@ static void leave_ui(void)
     }
 }
 
+/* Do not touch the panel until the whole JPEG has arrived. The old
+ * picture remains visible through slow BLE reads and truncated transfers. */
+static bool stage_motion(draw_t *d)
+{
+    d->jpeg = malloc(MOTION_MAX);
+    if (!d->jpeg) return false;
+    do {
+        uint32_t off = d->offset;
+        if (current_gen() != d->gen || !next_chunk(d) || d->offset > MOTION_MAX) return false;
+        memcpy(d->jpeg + off, d->chunk, d->have);
+        if (d->offset >= 4 && d->jpeg[d->offset - 2] == 0xff && d->jpeg[d->offset - 1] == 0xd9)
+            return d->jpeg[0] == 0xff && d->jpeg[1] == 0xd8;
+    } while (!d->last && d->offset < MOTION_MAX);
+    return false;
+}
+
 static bool show(uint64_t seq, uint32_t gen, unsigned frame)
 {
     draw_t *d = calloc(1, sizeof(*d));
@@ -228,6 +254,12 @@ static bool show(uint64_t seq, uint32_t gen, unsigned frame)
     d->seq = seq;
     d->frame = frame;
     d->gen = gen;
+    if ((seq >> 40) == 0x15b && (!stage_motion(d) || current_gen() != gen ||
+            muse_speech_busy() || muse_menu_is_open() || muse_ui_dark())) {
+        free(d->jpeg);
+        free(d);
+        return false;
+    }
     JDEC jd;
     JRESULT rc = jd_prepare(&jd, jpeg_in, d->pool, sizeof(d->pool), d);
     bool ok = false;
@@ -251,6 +283,7 @@ static bool show(uint64_t seq, uint32_t gen, unsigned frame)
     if (d->entered && !ok) leave_ui();
     ESP_LOGI(TAG, "reply image %s: %dx%d, %" PRIu32 " bytes, stack_free=%u", ok ? "shown" : "not shown",
              d->w, d->h, d->offset, (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    free(d->jpeg);
     free(d);
     return ok;
 }
@@ -289,19 +322,25 @@ static void image_task(void *arg)
             showing = show(seq, gen, 0);
             shown_gen = gen;
         }
-        /* Android short clips: an exact 53-bit-safe row id marks up to 12
-         * fixed-size JPEGs. Older companions only serve the first image. */
-        unsigned frames = (seq >> 40) == 0x15a ? (unsigned)((seq >> 32) & 255) : 0;
-        for (unsigned f = 1; showing && frames <= 12 && f < frames; ++f) {
-            /* Keep input responsive and never run a decoder alongside speech. */
-            for (int tick = 0; tick < 10 && current_gen() == gen; ++tick)
-                vTaskDelay(pdMS_TO_TICKS(50));
+        /* A 0x15b row is negotiated only on motion-capable idle polls.
+         * 255 means a live stream, ended by cancellation or a new turn. */
+        const bool motion = (seq >> 40) == 0x15b;
+        unsigned frames = (motion || (seq >> 40) == 0x15a) ? (unsigned)((seq >> 32) & 255) : 0;
+        const bool live = motion && frames == 255;
+        int64_t next = esp_timer_get_time() + (motion ? MOTION_MIN_US : 500000);
+        for (unsigned f = 1; showing && (live || (frames <= 12 && f < frames)); ++f) {
+            while (current_gen() == gen && esp_timer_get_time() < next)
+                vTaskDelay(pdMS_TO_TICKS(10));
+            next = esp_timer_get_time() + (motion ? MOTION_MIN_US : 500000);
             portENTER_CRITICAL(&s_lock);
             bool changed = s_img.pending != 0 || s_img.gen != gen;
             portEXIT_CRITICAL(&s_lock);
             if (changed || muse_speech_busy() || muse_menu_is_open() || muse_ui_dark()) break;
             muse_state_poke();
-            if (!show(seq, gen, f)) break;
+            if (!show(seq, gen, f)) {
+                ESP_LOGI(TAG, "cast ended before frame %u", f);
+                break;
+            }
         }
     }
 }
