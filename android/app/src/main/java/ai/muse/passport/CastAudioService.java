@@ -14,20 +14,34 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.Process;
+import android.util.Log;
 
-import java.util.Arrays;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.function.Consumer;
 
-/** Foreground recorder for app-only playback capture; it never uses the microphone source. */
+/**
+ * Foreground recorder for app-only playback capture; it never uses the
+ * microphone source. Captured PCM is resampled to 16 kHz mono and encoded as
+ * the same raw Opus packets the radio and reply speech use (960 samples =
+ * 60 ms, at most 120 bytes), so the Passport decodes and plays them through
+ * the speech path it already runs for radio.
+ */
 public final class CastAudioService extends Service {
     static final String ACTION_STOP = "ai.muse.passport.CAST_AUDIO_STOP";
     private static final String ACTION_PLAYING = "ai.muse.passport.CAST_AUDIO_PLAYING";
     static final String EXTRA_SESSION = "cast_audio_session";
     static final String EXTRA_RESULT = "cast_audio_result";
     static final String EXTRA_DATA = "cast_audio_data";
+    private static final String TAG = "CastAudio";
     private static final int NOTIFICATION_ID = 7;
+    private static final int FRAME_SAMPLES = 960;      // 60 ms at 16 kHz, one Opus packet
+    private static final int MAX_PACKETS = 24;         // 1.44 s of audio
+    private static final int[] RATES = {16000, 48000, 44100};
     private static final Object LOCK = new Object();
-    private static final Ring RING = new Ring();
+    private static final ArrayDeque<byte[]> PACKETS = new ArrayDeque<>();
     private static long activeSession;
     private static Consumer<String> statusSink;
 
@@ -38,12 +52,14 @@ public final class CastAudioService extends Service {
     private MediaProjection projection;
     private Thread reader;
 
+    static void log(String message) { Log.i(TAG, message); }
+
     static void registerStatus(long token, Consumer<String> sink) {
         synchronized (LOCK) {
             if (token >= activeSession) {
                 activeSession = token;
                 statusSink = sink;
-                RING.clear();
+                PACKETS.clear();
             }
         }
     }
@@ -52,19 +68,31 @@ public final class CastAudioService extends Service {
         synchronized (LOCK) {
             if (activeSession == token) statusSink = null;
         }
+        log("close session=" + token);
     }
 
-    static byte[] pull(long token) {
+    /** Newly encoded Opus packets for this session, oldest first; empties the queue. */
+    static List<byte[]> drain(long token) {
         synchronized (LOCK) {
-            if (token != activeSession) return new byte[0];
-            return RING.take();
+            if (token != activeSession || PACKETS.isEmpty()) return Collections.emptyList();
+            List<byte[]> out = new ArrayList<>(PACKETS);
+            PACKETS.clear();
+            return out;
+        }
+    }
+
+    private static void offer(long token, byte[] packet) {
+        synchronized (LOCK) {
+            if (token != activeSession) return;
+            while (PACKETS.size() >= MAX_PACKETS) PACKETS.pollFirst();
+            PACKETS.addLast(packet);
         }
     }
 
     static void setPlaying(long token, boolean value) {
         synchronized (LOCK) {
             if (token != activeSession) return;
-            if (!value) RING.clear();
+            if (!value) PACKETS.clear();
         }
         // The recorder keeps draining while paused, so old playback cannot surface later.
         CastAudioService service = current;
@@ -104,7 +132,7 @@ public final class CastAudioService extends Service {
         if (token != activeSession) {
             synchronized (LOCK) {
                 activeSession = token;
-                RING.clear();
+                PACKETS.clear();
             }
         }
         session = token;
@@ -120,50 +148,136 @@ public final class CastAudioService extends Service {
             if (projection == null) throw new IllegalStateException("projection unavailable");
             startCapture();
         } catch (RuntimeException e) {
+            Log.w(TAG, "cast audio start failed session=" + token, e);
             fail("音频投送启动失败，继续手机播放");
         }
         return START_NOT_STICKY;
     }
 
     private void startCapture() {
-        stopRecorderOnly();
+        stopReaderOnly();
         AudioPlaybackCaptureConfigurationCompat config = new AudioPlaybackCaptureConfigurationCompat(projection);
-        int min = AudioRecord.getMinBufferSize(8000, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT);
-        if (min <= 0) min = 4096;
-        record = new AudioRecord.Builder().setAudioFormat(new AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(8000)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
-                .setBufferSizeInBytes(Math.max(min, 4096))
-                .setAudioPlaybackCaptureConfig(config.value).build();
-        if (record.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("recorder unavailable");
         final long generation = session;
         projection.registerCallback(new MediaProjection.Callback() {
             @Override public void onStop() { if (generation == session) fail("投送已停止，继续手机播放"); }
         }, null);
-        record.startRecording();
-        if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException("recording unavailable");
+        RuntimeException last = null;
+        int rate = 0;
+        AudioRecord rec = null;
+        for (int candidate : RATES) {
+            AudioRecord attempt = null;
+            try {
+                int min = AudioRecord.getMinBufferSize(candidate, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT);
+                attempt = new AudioRecord.Builder().setAudioFormat(new AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(candidate)
+                                .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                        .setBufferSizeInBytes(Math.max(min > 0 ? min : 4096, 4096))
+                        .setAudioPlaybackCaptureConfig(config.value).build();
+                if (attempt.getState() != AudioRecord.STATE_INITIALIZED) {
+                    throw new IllegalStateException("recorder state " + attempt.getState());
+                }
+                attempt.startRecording();
+                if (attempt.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw new IllegalStateException("recording state " + attempt.getRecordingState());
+                }
+                rec = attempt;
+                rate = candidate;
+                break;
+            } catch (RuntimeException e) {
+                last = e;
+                Log.w(TAG, "playback capture unavailable at " + candidate + " Hz: " + e);
+                if (attempt != null) { try { attempt.release(); } catch (RuntimeException ignored) { } }
+            }
+        }
+        if (rec == null) {
+            throw new IllegalStateException("no capture rate available", last);
+        }
+        record = rec;
         running = true;
-        reader = new Thread(() -> readLoop(generation), "CastAudio");
+        final AudioRecord captureRecord = rec;
+        final int captureRate = rate;
+        log("capture started session=" + generation + " rate=" + rate + " buffer=" + rec.getBufferSizeInFrames());
+        reader = new Thread(() -> readLoop(generation, captureRecord, captureRate), "CastAudio");
         reader.start();
     }
 
-    private void readLoop(long generation) {
-        short[] pcm = new short[512];
-        while (running && generation == session) {
-            int count = record.read(pcm, 0, pcm.length);
-            if (count <= 0) continue;
-            if (!playing || generation != activeSession) continue;
-            int peak = 0;
-            for (int i = 0; i < count; i++) peak = Math.max(peak, Math.abs((int) pcm[i]));
-            if (peak <= 8) continue; // Do not expose pure silence.
-            byte[] encoded = new byte[count];
-            for (int i = 0; i < count; i++) encoded[i] = linearToMulaw(pcm[i]);
-            synchronized (LOCK) { if (generation == activeSession && playing) RING.add(encoded); }
+    /** Feeds captured PCM into 960-sample frames and queues one Opus packet per frame. */
+    private void readLoop(long generation, AudioRecord rec, int rate) {
+        final OpusEncoder encoder;
+        try {
+            encoder = new OpusEncoder();
+        } catch (RuntimeException | Error e) {
+            Log.e(TAG, "opus encoder unavailable", e);
+            fail("音频编码不可用，继续手机播放");
+            return;
         }
+        final short[] in = new short[960];
+        final short[] frame = new short[FRAME_SAMPLES];
+        final double step = rate / 16000.0;
+        int fill = 0;
+        double pos = 0;
+        double prev = 0;
+        boolean first = true;
+        boolean encodeFailed = false;
+        long reads = 0, frames = 0, bytes = 0, dropped = 0, peak = 0, lastLog = System.currentTimeMillis();
+        try {
+            while (running && generation == session) {
+                int count = rec.read(in, 0, in.length);
+                if (count <= 0) {
+                    if (count < 0) { log("read error " + count); try { Thread.sleep(20); } catch (InterruptedException e) { break; } }
+                    continue;
+                }
+                reads++;
+                if (!playing || generation != activeSession) { fill = 0; pos = 0; first = true; continue; }
+                if (first) { prev = in[0]; pos = 0; first = false; }
+                for (int i = 0; i < count; i++) {
+                    int v = Math.abs((int) in[i]); if (v > peak) peak = v;
+                }
+                // Virtual buffer [prev, in[0..count-1]]: output samples sit at fractional positions.
+                while (pos < count) {
+                    int i = (int) pos;
+                    double f = pos - i;
+                    double a = (i == 0) ? prev : in[i - 1];
+                    double b = in[i];
+                    frame[fill++] = (short) Math.round(a + (b - a) * f);
+                    if (fill == FRAME_SAMPLES) {
+                        fill = 0;
+                        byte[] packet;
+                        try {
+                            packet = encoder.packet(frame);
+                        } catch (RuntimeException e) {
+                            encodeFailed = true;
+                            Log.e(TAG, "opus encode failed", e);
+                            break;
+                        }
+                        frames++;
+                        bytes += packet.length;
+                        if (playing && generation == activeSession) offer(generation, packet);
+                        else dropped++;
+                    }
+                    pos += step;
+                }
+                if (encodeFailed) break;
+                prev = in[count - 1];
+                pos -= count;
+                long now = System.currentTimeMillis();
+                if (now - lastLog >= 5000) {
+                    lastLog = now;
+                    log("session=" + generation + " rate=" + rate + " reads=" + reads + " frames=" + frames
+                            + " bytes=" + bytes + " peak=" + peak + " dropped=" + dropped);
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "capture read failed", e);
+        } finally {
+            try { encoder.close(); } catch (RuntimeException ignored) { }
+        }
+        log("read loop ended session=" + generation + " frames=" + frames + " bytes=" + bytes + " peak=" + peak);
     }
 
     private void fail(String message) {
+        log("fail: " + message);
         notifyStatus(message);
         stopCapture();
     }
@@ -174,63 +288,49 @@ public final class CastAudioService extends Service {
         if (sink != null) sink.accept(message);
     }
 
-    private void stopRecorderOnly() {
+    private void stopReaderOnly() {
         running = false;
-        Thread old = reader;
-        if (old != null && old != Thread.currentThread()) {
-            try { old.join(200); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-        }
+        AudioRecord old = record;
+        record = null;
+        if (old != null) { try { old.stop(); } catch (RuntimeException ignored) { } }
+        Thread t = reader;
         reader = null;
-        if (record != null) { record.stop(); record.release(); record = null; }
-        if (projection != null) { projection.stop(); projection = null; }
+        if (t != null && t != Thread.currentThread()) {
+            try { t.join(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        if (old != null) { try { old.release(); } catch (RuntimeException ignored) { } }
+    }
+
+    private void stopRecorderOnly() {
+        stopReaderOnly();
+        MediaProjection p = projection;
+        projection = null;
+        if (p != null) { try { p.stop(); } catch (RuntimeException ignored) { } }
     }
 
     private void stopCapture() {
         stopRecorderOnly();
         synchronized (LOCK) {
-            if (activeSession == session) { RING.clear(); statusSink = null; activeSession = 0; }
+            PACKETS.clear();
+            if (activeSession == session) { statusSink = null; activeSession = 0; }
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
-    @Override public void onDestroy() { stopRecorderOnly(); if (current == this) current = null; super.onDestroy(); }
+    @Override public void onDestroy() {
+        log("service destroyed session=" + session);
+        stopRecorderOnly();
+        synchronized (LOCK) {
+            PACKETS.clear();
+            if (activeSession == session) { activeSession = 0; statusSink = null; }
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        if (current == this) current = null;
+        super.onDestroy();
+    }
+
     @Override public IBinder onBind(Intent intent) { return null; }
-
-    static byte linearToMulaw(short sample) {
-        int value = sample;
-        int sign = value < 0 ? 0x80 : 0;
-        if (value < 0) value = -value;
-        if (value > 32635) value = 32635;
-        value += 132;
-        int exponent = 7;
-        for (int mask = 0x4000; exponent > 0 && (value & mask) == 0; exponent--, mask >>= 1) { }
-        int mantissa = (value >> (exponent + 3)) & 0x0f;
-        return (byte) ~(sign | (exponent << 4) | mantissa);
-    }
-
-    private static final class Ring {
-        private final byte[] data = new byte[2000];
-        private int start, size;
-        void clear() { start = size = 0; }
-        void add(byte[] bytes) {
-            int from = Math.max(0, bytes.length - data.length);
-            for (int i = from; i < bytes.length; i++) {
-                if (size == data.length) { start = (start + 1) % data.length; size--; }
-                data[(start + size) % data.length] = bytes[i]; size++;
-            }
-        }
-        byte[] take() {
-            if (size == 0) return new byte[0];
-            int count = Math.min(size, 2000);
-            byte[] out = new byte[count];
-            int from = size > 1000 ? size - 1000 : 0; // First pull is about 125 ms, not stale backlog.
-            count = size - from;
-            for (int i = 0; i < count; i++) out[i] = data[(start + from + i) % data.length];
-            start = (start + size) % data.length; size = 0;
-            return out;
-        }
-    }
 
     /** Keeps the API reference in one place while retaining an API 26 class file. */
     private static final class AudioPlaybackCaptureConfigurationCompat {

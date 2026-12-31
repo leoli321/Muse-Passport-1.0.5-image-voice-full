@@ -181,11 +181,7 @@ private TextView boardVolume;
         LinearLayout panel=new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.addView(frame,new LinearLayout.LayoutParams(-1,-2));
-        CheckBox smooth=new CheckBox(this);
-        smooth.setText("流畅投送 · 手机压缩（取消可提高清晰度）");
-        smooth.setChecked(getSharedPreferences("passport_ai",0).getBoolean("smooth_tv",true));
-        smooth.setOnCheckedChangeListener((v,on)->getSharedPreferences("passport_ai",0).edit().putBoolean("smooth_tv",on).apply());
-        panel.addView(smooth);
+        panel.addView(clarityRow());
         CheckBox sound=new CheckBox(this);
         sound.setText("声音也投到板子（实验 · 每次投送需系统授权）");
         sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false));
@@ -216,6 +212,34 @@ private TextView boardVolume;
         video.setOnErrorListener((mp,what,extra)->{if(dialog.isShowing())source.next();return true;});
         source.start();
     }
+    private static String qualityText(int level){
+        int n=Math.max(0,Math.min(ClipFrames.CLARITY.length-1,level));
+        return "清晰度 · "+ClipFrames.CLARITY[n]+"（"+ClipFrames.clarityWidth(n)+"×"+ClipFrames.clarityHeight(n)+"，往右更清晰、帧率略降）";
+    }
+    /** Horizontal clarity slider shared by the TV and local-video cast dialogs; live casts read the saved stop. */
+    private View clarityRow(){
+        LinearLayout box=new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24),dp(8),dp(24),0);
+        final int[] quality={Math.max(0,Math.min(ClipFrames.CLARITY.length-1,
+                getSharedPreferences("passport_ai",0).getInt("cast_quality",2)))};
+        TextView label=text(qualityText(quality[0]),14,INK,false);
+        box.addView(label,new LinearLayout.LayoutParams(-1,-2));
+        SeekBar clarity=new SeekBar(this);
+        clarity.setMax(ClipFrames.CLARITY.length-1);
+        clarity.setProgress(quality[0]);
+        clarity.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(SeekBar b,int n,boolean user){
+                quality[0]=n;
+                label.setText(qualityText(n));
+                if(user)getSharedPreferences("passport_ai",0).edit().putInt("cast_quality",n).apply();
+            }
+            public void onStartTrackingTouch(SeekBar b){}
+            public void onStopTrackingTouch(SeekBar b){getSharedPreferences("passport_ai",0).edit().putInt("cast_quality",quality[0]).apply();}
+        });
+        box.addView(clarity);
+        return box;
+    }
     private LiveCast[] castButton(AlertDialog dialog, VideoView video){
         LiveCast[] live={null};
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
@@ -243,16 +267,14 @@ private TextView boardVolume;
         audioPump=true;
         new Thread(()->{
             while(audioPump && castAudio==session){
-                byte[] samples=session.pull();
-                if(samples.length>0){
-                    for(int off=0;off<samples.length;off+=200){
-                        int n=Math.min(200,samples.length-off);
-                        byte[] body=new byte[1+n];body[0]=0;
-                        System.arraycopy(samples,off,body,1,n);
-                        if(!BridgeService.sendCastAudio(body))break; // BLE busy: drop this batch, keep latency low
-                    }
+                java.util.List<byte[]> packets=session.drain();
+                for(byte[] packet:packets){
+                    // CAST_AUDIO kind 0: one raw Opus packet (16 kHz mono, 60 ms, <=120 bytes), like radio.
+                    byte[] body=new byte[1+packet.length];body[0]=0;
+                    System.arraycopy(packet,0,body,1,packet.length);
+                    BridgeService.sendCastAudio(body); // BLE busy: drop this packet, keep latency low
                 }
-                try{Thread.sleep(samples.length>0?35:50);}catch(InterruptedException e){break;}
+                try{Thread.sleep(packets.isEmpty()?20:12);}catch(InterruptedException e){break;}
             }
         },"CastAudioPump").start();
     }
@@ -300,7 +322,9 @@ private TextView boardVolume;
             int w=video.getWidth(),h=video.getHeight();
             if(!video.isPlaying()){tick.postDelayed(this,300);return;}
             if(w<1||h<1){next(false);return;}
-            float fit=Math.min(192f/w,128f/h);
+            final int quality=Math.max(0,Math.min(ClipFrames.CLARITY.length-1,
+                    getSharedPreferences("passport_ai",0).getInt("cast_quality",2)));
+            float fit=Math.min((float)ClipFrames.clarityWidth(quality)/w,(float)ClipFrames.clarityHeight(quality)/h);
             android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(
                     Math.max(1,Math.round(w*fit)),Math.max(1,Math.round(h*fit)),android.graphics.Bitmap.Config.ARGB_8888);
             try{
@@ -308,15 +332,12 @@ private TextView boardVolume;
                     if(closed||result!=android.view.PixelCopy.SUCCESS){bmp.recycle();next(false);return;}
                     worker.execute(()->{
                         byte[] jpeg=null;
-                        try{
-                            boolean smooth=getSharedPreferences("passport_ai",0).getBoolean("smooth_tv",true);
-                            jpeg=smooth?ClipFrames.smooth(bmp):ClipFrames.encode(bmp);
-                        }catch(RuntimeException ignored){}finally{bmp.recycle();}
+                        try{jpeg=ClipFrames.live(bmp,quality);}catch(RuntimeException ignored){}finally{bmp.recycle();}
                         byte[] frame=jpeg;
                         tick.post(()->{
                             if(closed||version!=clipVersion){close();return;}
                             if(frame==null){next(false);return;}
-                            if(token==0)token=BridgeService.beginLive(frame);
+                            if(token==0)token=BridgeService.beginLive(frame,"视频 · "+ClipFrames.CLARITY[quality]);
                             else if(!BridgeService.setLive(token,frame)){close();return;}
                             next(true);
                         });
@@ -406,6 +427,32 @@ private TextView boardVolume;
         stop.setOnClickListener(v->{clipVersion++;BridgeService.cancelCast();notice("已停止投送");});
         add(box,stop,6);
         sheet("小丑鱼与灯笼鱼",box);
+        send.performClick();
+    }
+    private void fireworks(){
+        LinearLayout box=group();
+        FireworksView show=new FireworksView(this);box.addView(show,new LinearLayout.LayoutParams(-1,-2));
+        add(box,text("轻触画面暂停或继续。夜空水面上的 3D 烟花：每朵都是真实三维弹道，近大远小，水里还有倒影。",14,MUTED,false),10);
+        add(box,text("牡丹、菊花、三维烟花环、双色同心与垂柳五种花型；板子上按 240×152 循环播放约 12 秒的焰火秀。",13,MUTED,false),8);
+        Button send=button("重新投送 · 3D 烟花",true);
+        send.setOnClickListener(v->{
+            int version=++clipVersion;send.setEnabled(false);
+            new Thread(()->{
+                byte[][] frames;
+                try{frames=FireworksView.clip();}catch(Exception e){runOnUiThread(()->{send.setEnabled(true);notice("烟花场景生成失败");});return;}
+                runOnUiThread(()->{
+                    if(isDestroyed()||isFinishing())return;
+                    send.setEnabled(true);
+                    if(version!=clipVersion||!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))return;
+                    notice(BridgeService.queueCast(frames,true,"3D 烟花 · 240×152"));
+                });
+            },"FireworksPreview").start();
+        });add(box,send,8);
+        add(box,text("打开后自动投送。新固件全宽循环播放，旧固件逐图显示。",13,MUTED,false),10);
+        Button stop=button("停止板子烟花",false);
+        stop.setOnClickListener(v->{clipVersion++;BridgeService.cancelCast();notice("已停止投送");});
+        add(box,stop,6);
+        sheet("3D 烟花",box);
         send.performClick();
     }
     private void refreshMedia(boolean xiao){
@@ -602,7 +649,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.50",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.53",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -661,6 +708,8 @@ private TextView boardVolume;
         studyButton.setOnClickListener(v->studyMenu());add(xiaoPanel,studyButton,8);
         Button fish=button("3D 鱼缸 · 小丑鱼和灯笼鱼",false);
         fish.setOnClickListener(v->aquarium());add(xiaoPanel,fish,6);
+        Button fireworks=button("3D 烟花 · 夜空焰火秀",false);
+        fireworks.setOnClickListener(v->fireworks());add(xiaoPanel,fireworks,6);
         Button radio=button("网络直播 · 广播 / 电视",false);
         radio.setOnClickListener(v->radioDialog());add(xiaoPanel,radio,6);
         Button tv=button("电视直播 · 央视、卫视与境外",false);
@@ -738,7 +787,7 @@ private TextView boardVolume;
             catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
         });
         add(xiaoPanel,clip,6);
-        add(xiaoPanel,text("视频和电视可连续投送，声音默认在手机播放；在电视投送里勾选「声音也投到板子」可把声音一起送过去（需 1.0.50 固件）。请保持播放器开启。旧固件仅逐图显示。",13,MUTED,false),6);
+        add(xiaoPanel,text("视频和电视可连续投送，清晰度用投送弹窗里的滑块调整（往右更清晰：流畅/标准/清晰/超清，帧率略降）。勾选「声音也投到板子」可把声音一起送过去（需 1.0.52 固件）。请保持播放器开启。旧固件仅逐图显示。",13,MUTED,false),6);
         cancelPicture.setText("停止投送 · 取消图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
@@ -925,8 +974,12 @@ private TextView boardVolume;
         MediaController controls=new MediaController(this);
         video.setMediaController(controls);
         controls.setAnchorView(video);
+        LinearLayout videoPanel=new LinearLayout(this);
+        videoPanel.setOrientation(LinearLayout.VERTICAL);
+        videoPanel.addView(frame,new LinearLayout.LayoutParams(-1,-2));
+        videoPanel.addView(clarityRow());
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机预览 · 原视频")
-                .setView(frame).setNegativeButton("关闭",null)
+                .setView(videoPanel).setNegativeButton("关闭",null)
                 .setNeutralButton("连续投送",null)
                 .setPositiveButton("前6秒短片",(d,w)->prepareClip(uri)).create();
         LiveCast[] live=castButton(dialog,video);

@@ -9,15 +9,28 @@ import java.io.ByteArrayOutputStream;
 /** Silent JPEG strip for the C3. At most two 1536-byte reads per frame. */
 final class ClipFrames {
     static final int COUNT=36, WIDTH=192, HEIGHT=128, LIMIT=3071;
+    /**
+     * Live-cast clarity stops, from smooth to crisp: output width, height, JPEG
+     * byte budget (one 1536-byte board read each step) and the quality ladder.
+     * The board stages at most 6144 bytes per motion frame, so level 3 stops at 6000.
+     */
+    private static final int[][] LEVELS={
+        {160,106,1535, 58,44,32,22,12,5},
+        {192,128,3070, 64,50,38,26,15,7},
+        {240,152,4606, 68,54,42,30,20,10},
+        {240,152,6000, 86,72,60,48,38,28,18,10},
+    };
+    static final String[] CLARITY={"流畅","标准","清晰","超清"};
+    private static final int[] LADDER={64,48,34,22,12,5};
 
     static byte[] reef(Bitmap bitmap){
-        return compress(bitmap,4607);
+        return compress(bitmap,4607,LADDER);
     }
 
     // Stay under the BLE chunk boundary, including for detailed/noisy scenes.
-    private static byte[] compress(Bitmap frame,int budget){
+    private static byte[] compress(Bitmap frame,int budget,int[] ladder){
         ByteArrayOutputStream out=new ByteArrayOutputStream(budget);
-        for(int quality:new int[]{64,48,34,22,12,5}){
+        for(int quality:ladder){
             out.reset();
             if(frame.compress(Bitmap.CompressFormat.JPEG,quality,out)&&out.size()<=budget)
                 return out.toByteArray();
@@ -26,31 +39,39 @@ final class ClipFrames {
     }
 
     static byte[] smooth(Bitmap src){
-        return encode(src,1535);
+        return render(src,WIDTH,HEIGHT,1535,LADDER);
     }
     static byte[] encode(Bitmap src){
-        return encode(src,LIMIT);
+        return render(src,WIDTH,HEIGHT,LIMIT,LADDER);
     }
-    private static byte[] encode(Bitmap src,int budget) {
-        Bitmap output=Bitmap.createBitmap(WIDTH,HEIGHT,Bitmap.Config.ARGB_8888);
+    private static int clamp(int level){return Math.max(0,Math.min(LEVELS.length-1,level));}
+    static int clarityWidth(int level){return LEVELS[clamp(level)][0];}
+    static int clarityHeight(int level){return LEVELS[clamp(level)][1];}
+    /** One live-cast frame at clarity level 0..3, always a JPEG within the board's 6144-byte motion cap. */
+    static byte[] live(Bitmap src,int level){
+        int[] l=LEVELS[clamp(level)];
+        return render(src,l[0],l[1],l[2],java.util.Arrays.copyOfRange(l,3,l.length));
+    }
+    private static byte[] render(Bitmap src,int width,int height,int budget,int[] ladder) {
+        Bitmap output=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
         try {
             Canvas canvas=new Canvas(output);
             Paint brush=new Paint(Paint.FILTER_BITMAP_FLAG);
-            float scale=Math.min((float)WIDTH/src.getWidth(),(float)HEIGHT/src.getHeight());
+            float scale=Math.min((float)width/src.getWidth(),(float)height/src.getHeight());
             int w=Math.max(1,Math.round(src.getWidth()*scale)),h=Math.max(1,Math.round(src.getHeight()*scale));
-            int x=(WIDTH-w)/2,y=(HEIGHT-h)/2;
+            int x=(width-w)/2,y=(height-h)/2;
             Rect target=new Rect(x,y,x+w,y+h);
             canvas.drawColor(Color.BLACK);
             canvas.drawBitmap(src,null,target,brush);
-            byte[] jpeg=compress(output,budget);
+            byte[] jpeg=compress(output,budget,ladder);
             if(jpeg!=null)return jpeg;
             // Low-pass fallback keeps the original field of view.
             Bitmap filtered=Bitmap.createScaledBitmap(output,96,64,true);
             try{
-                canvas.drawBitmap(filtered,null,new Rect(0,0,WIDTH,HEIGHT),brush);
-                jpeg=compress(output,budget);
+                canvas.drawBitmap(filtered,null,new Rect(0,0,width,height),brush);
+                jpeg=compress(output,budget,ladder);
                 // A busy scene may need a second read. Never interrupt the stream for it.
-                return jpeg!=null?jpeg:compress(output,LIMIT);
+                return jpeg!=null?jpeg:compress(output,6142,LADDER);
             }finally{filtered.recycle();}
         } finally {output.recycle();}
     }

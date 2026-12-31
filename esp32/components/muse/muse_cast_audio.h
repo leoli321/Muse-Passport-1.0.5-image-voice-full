@@ -1,5 +1,6 @@
-/* Phone-cast media audio: G.711 u-law, 8 kHz mono, streamed over the phone
- * bridge while the phone casts video to the board. */
+/* Phone-cast media audio: raw Opus packets, 16 kHz mono, 60 ms (960 samples,
+ * at most 120 bytes), the same encoding the radio and reply speech use,
+ * streamed over the phone bridge while the phone casts video to the board. */
 #pragma once
 
 #include <stdbool.h>
@@ -9,11 +10,11 @@
 /* Create the ring lock; call once from phone_bridge_init(). */
 void muse_cast_audio_init(void);
 
-/* Append captured u-law samples. Starts playback on the first bytes and the
- * task stops by itself when the phone stops sending. */
+/* Append one Opus packet. Starts playback on the first packet and the task
+ * stops by itself after about 600 ms without new packets. */
 void muse_cast_audio_receive(const uint8_t *data, size_t len);
 
-/* Drop buffered audio; playback ends after at most one idle window. */
+/* Drop buffered packets and end playback promptly. */
 void muse_cast_audio_stop(void);
 
 /* True while the speaker is playing phone-cast audio. */

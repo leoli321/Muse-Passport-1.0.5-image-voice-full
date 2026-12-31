@@ -94,9 +94,9 @@ public final class CastAudio implements AutoCloseable {
         CastAudioService.setPlaying(session, playing);
     }
 
-    /** Returns newly captured μ-law samples without waiting for the recorder thread. */
-    public byte[] pull() {
-        return closed ? new byte[0] : CastAudioService.pull(session);
+    /** Newly encoded Opus packets (16 kHz mono, 60 ms each) since the last call. */
+    public java.util.List<byte[]> drain() {
+        return closed ? java.util.Collections.emptyList() : CastAudioService.drain(session);
     }
 
     @Override public void close() {
@@ -104,12 +104,10 @@ public final class CastAudio implements AutoCloseable {
         closed = true;
         waitingProjection = false;
         CastAudioService.unregisterStatus(session);
-        Intent stop = new Intent(activity, CastAudioService.class)
-                .setAction(CastAudioService.ACTION_STOP)
-                .putExtra(CastAudioService.EXTRA_SESSION, session);
+        // Plain stopService: the service cleans up in onDestroy(). Never startForegroundService()
+        // for teardown - a foreground-started service that does not call startForeground() is killed.
         try {
-            if (Build.VERSION.SDK_INT >= 26) activity.startForegroundService(stop);
-            else activity.startService(stop);
+            activity.stopService(new Intent(activity, CastAudioService.class));
         } catch (RuntimeException ignored) {
             // The service may already have been reclaimed; the session token still prevents reuse.
         }

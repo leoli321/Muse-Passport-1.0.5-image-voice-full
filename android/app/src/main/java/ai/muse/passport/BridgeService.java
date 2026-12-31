@@ -41,7 +41,7 @@ public final class BridgeService extends Service {
     private Network network;
     private SpeechEngine speech;
     private volatile boolean speechSupported, speechFollowSupported;
-    /** Board firmware advertises "cast_audio":"mulaw-8000-v1" in its credentials. */
+    /** Board firmware advertises "cast_audio":"opus-16000-60-v1" in its credentials. */
     static volatile boolean castAudioSupported;
     private final BridgeProtocol protocol=new BridgeProtocol();
     private final ArrayDeque<Write> writes=new ArrayDeque<>();
@@ -240,7 +240,7 @@ public final class BridgeService extends Service {
                 sdkSettingsSupported=info.optBoolean("sdk_settings",false);
                 speechSupported="opus-16000-60-v1".equals(info.optString("reply_speech")) && mtu>=140;
                 speechFollowSupported=speechSupported && "source-v1".equals(info.optString("speech_follow")) && mtu>=144;
-                castAudioSupported=speechSupported && "mulaw-8000-v1".equals(info.optString("cast_audio"));
+                castAudioSupported=speechSupported && "opus-16000-60-v1".equals(info.optString("cast_audio"));
                 if (!sdkSettingsPending) sdkSettingsStatus=sdkSettingsSupported
                         ? (sdkTokenConfigured?"SDK token 已设置":"尚未设置 SDK token")
                         : "请升级 Passport 固件以设置 SDK token";
@@ -392,8 +392,8 @@ public final class BridgeService extends Service {
     }
     public byte[] speechReady() {
         String caps=speechSupported?(speechFollowSupported
-                ?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"mulaw-8000-v1\"}"
-                :"{\"reply_speech\":\"opus-16000-60-v1\",\"cast_audio\":\"mulaw-8000-v1\"}"):"";
+                ?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"opus-16000-60-v1\"}"
+                :"{\"reply_speech\":\"opus-16000-60-v1\",\"cast_audio\":\"opus-16000-60-v1\"}"):"";
         return caps.getBytes(StandardCharsets.UTF_8);
     }
     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}
@@ -523,30 +523,34 @@ public final class BridgeService extends Service {
         final boolean reef;
         volatile byte[] live;
         final String label;
-        Cast(long id,byte[][] data,boolean fish,byte[] stream,int bytes){
+        Cast(long id,byte[][] data,boolean fish,byte[] stream,String kind,int bytes){
             token=id;frames=data;reef=fish;live=stream;
-            label=stream!=null?"视频 · 192×128":(fish?"鱼缸 · 240×152":"视频 · 192×128")
-                    +" · "+data.length+" 帧 · "+((bytes+1023)/1024)+" KB";
+            label=kind+(data.length==0?"":" · "+data.length+" 帧")+" · "+((bytes+1023)/1024)+" KB";
         }
     }
     private static long serial;
     private static volatile Cast cast;
     private static String castInfo="";
     private static long castFinished;
-    static synchronized String queueCast(byte[][] frames,boolean reef){
-        if(frames==null||frames.length!=(reef?72:ClipFrames.COUNT))return "视频压缩失败，请换一个视频";
+    static synchronized String queueCast(byte[][] frames,boolean reef){return queueCast(frames,reef,null);}
+    /** @param sceneName names a generated 240x152 scene (for example the 3D fireworks show). */
+    static synchronized String queueCast(byte[][] frames,boolean reef,String sceneName){
+        if(frames==null||frames.length!=(reef?72:ClipFrames.COUNT))
+            return sceneName!=null?"场景压缩失败，请重试":(reef?"鱼缸预览生成失败":"视频压缩失败，请换一个视频");
         int bytes=0;
         for(byte[] frame:frames){
             if(frame==null||frame.length==0||frame.length>(reef?6144:ClipFrames.LIMIT))return "压缩帧异常";
             bytes+=frame.length;
         }
         nextPicture.set(null);nextTrack.set(null);lastPicture=frames[0];
-        cast=new Cast(++serial,frames,reef,null,bytes);
+        String kind=sceneName!=null?sceneName:(reef?"鱼缸 · 240×152":"视频 · 192×128");
+        cast=new Cast(++serial,frames,reef,null,kind,bytes);
         return castInfo=cast.label+(passportLinked?" · 等待板子自动取帧":" · 请在两分钟内连接板子");
     }
-    static synchronized long beginLive(byte[] frame){
+    static synchronized long beginLive(byte[] frame){return beginLive(frame,"视频 · 192×128");}
+    static synchronized long beginLive(byte[] frame,String kind){
         nextPicture.set(null);nextTrack.set(null);
-        cast=new Cast(++serial,new byte[0][],false,frame,0);
+        cast=new Cast(++serial,new byte[0][],false,frame,kind,0);
         castInfo=cast.label+" · 等待板子自动取帧";
         return serial;
     }

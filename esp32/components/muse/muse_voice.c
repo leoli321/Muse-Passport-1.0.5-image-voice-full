@@ -17,6 +17,7 @@
 
 #include "muse_voice.h"
 #include "muse_speech.h"
+#include "muse_cast_audio.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -838,7 +839,7 @@ static void voice_task(void *arg)
             bool battery = muse_state_on_battery();
             bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback;
 #if CONFIG_MUSE_PHONE_BRIDGE
-            rest = rest && !muse_speech_busy();
+            rest = rest && !muse_speech_busy() && !muse_cast_audio_busy();
 #endif
 #if HOLD_NOTES
             /* A press goes first: send_held() leaves it queued and returns

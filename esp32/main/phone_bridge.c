@@ -137,7 +137,7 @@ static void credentials(void) {
     cJSON_AddBoolToObject(root,"sdk_settings",true);
     cJSON_AddStringToObject(root,"reply_speech","opus-16000-60-v1");
     cJSON_AddStringToObject(root,"speech_follow","source-v1");
-    cJSON_AddStringToObject(root,"cast_audio","mulaw-8000-v1");
+    cJSON_AddStringToObject(root,"cast_audio","opus-16000-60-v1");
     cJSON_AddBoolToObject(root,"sdk_token_configured",identity_sdk_token()!=NULL);
     char vm[MUSE_VM_MAX+1]; muse_settings_hatch_vm(vm);
     cJSON_AddStringToObject(root,"vm_id",vm);
@@ -216,7 +216,7 @@ static void worker(void *arg) {
                             atomic_store(&speech_follow_capable,atomic_load(&speech_capable)
                                 && follow && !strcmp(follow,"source-v1") && ble_att_mtu(atomic_load(&conn))>=144);
                             const char *cast=cJSON_GetStringValue(cJSON_GetObjectItem(r,"cast_audio"));
-                            atomic_store(&cast_audio_capable,cast && !strcmp(cast,"mulaw-8000-v1")
+                            atomic_store(&cast_audio_capable,cast && !strcmp(cast,"opus-16000-60-v1")
                                 && ble_att_mtu(atomic_load(&conn))>=140);
                             if (!atomic_load(&cast_audio_capable)) muse_cast_audio_stop();
                             cJSON_Delete(r);
@@ -260,9 +260,10 @@ static int access(uint16_t handle,uint16_t attr,struct ble_gatt_access_ctxt *ctx
         muse_speech_receive(b+HEADER,n-HEADER);
         return 0;
     }
-    /* [kind] + payload. kind 0 = u-law samples (at most 200 per write), kind 1 = stop. */
+    /* [kind] + payload. kind 0 = one Opus packet (16 kHz mono, 60 ms, at most
+     * 120 bytes, the radio encoding), kind 1 = stop. */
     if (type==CAST_AUDIO) {
-        if (!atomic_load(&cast_audio_capable) || flags!=3 || off || n<HEADER+1 || n>HEADER+1+200)
+        if (!atomic_load(&cast_audio_capable) || flags!=3 || off || n<HEADER+1 || n>HEADER+1+120)
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         uint8_t kind=b[HEADER];
         if (kind==0 && n>HEADER+1) muse_cast_audio_receive(b+HEADER+1,n-HEADER-1);
