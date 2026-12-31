@@ -496,8 +496,58 @@ public final class BridgeService extends Service {
     }
     public String takeXiaoTrack(){return nextTrack.getAndSet(null);}
     public String trackTitle(String id){return LocalTracks.title(this,id);}
-    static final java.util.concurrent.atomic.AtomicReference<byte[][]> nextClip=new java.util.concurrent.atomic.AtomicReference<>();
-    public byte[][] takeXiaoClip(){return nextClip.getAndSet(null);}
+    private static final class Cast {
+        final long token, start;
+        final byte[][] frames;
+        final boolean reef;
+        final String label;
+        Cast(long id,byte[][] data,boolean fish,int bytes){
+            token=id;frames=data;reef=fish;start=android.os.SystemClock.elapsedRealtime();
+            label=(fish?"鱼缸":"视频")+" · 192×128 · "+data.length+" 帧 · "+((bytes+1023)/1024)+" KB";
+        }
+    }
+    private static long serial;
+    private static volatile Cast cast;
+    private static String castInfo="";
+    private static long castFinished;
+    static synchronized String queueCast(byte[][] frames,boolean reef){
+        if(frames==null||frames.length!=ClipFrames.COUNT)return "视频压缩失败，请换一个视频";
+        int bytes=0;
+        for(byte[] frame:frames){
+            if(frame==null||frame.length==0||frame.length>ClipFrames.LIMIT)return "压缩帧异常";
+            bytes+=frame.length;
+        }
+        nextPicture.set(null);nextTrack.set(null);lastPicture=frames[0];
+        cast=new Cast(++serial,frames,reef,bytes);
+        return castInfo=cast.label+(passportLinked?" · 等待板子自动取帧":" · 请在两分钟内连接板子");
+    }
+    static synchronized void cancelCast(){cast=null;castInfo="";}
+    static synchronized String castStatus(){
+        if(cast!=null && android.os.SystemClock.elapsedRealtime()-cast.start>120000){
+            castFinished=android.os.SystemClock.elapsedRealtime();cast=null;castInfo="投送超时，请检查蓝牙与固件后重试";
+        }
+        if(cast==null&&android.os.SystemClock.elapsedRealtime()-castFinished>10000)castInfo="";
+        return castInfo;
+    }
+    public long boardToken(){castStatus();Cast c=cast;return c==null?0:c.token;}
+    public byte[][] boardFrames(long id){Cast c=cast;return c!=null&&c.token==id?c.frames:null;}
+    public boolean boardReef(long id){Cast c=cast;return c!=null&&c.token==id&&c.reef;}
+    public void boardProgress(long id,int done,int round,boolean legacy){
+        synchronized(BridgeService.class){
+            if(cast!=null&&cast.token==id){
+                castInfo=cast.label+(legacy?" · 逐图模式":"")+(cast.reef?" · 第 "+round+"/3 轮":"")+" · 已响应 "+done+"/"+cast.frames.length;
+            }
+        }
+    }
+    public void boardEnd(long id,String result){
+        synchronized(BridgeService.class){
+            if(cast!=null&&cast.token==id){
+                castFinished=android.os.SystemClock.elapsedRealtime();
+                castInfo=cast.label+" · "+result;
+                cast=null;
+            }
+        }
+    }
     public byte[] takeXiaoPicture() { return nextPicture.getAndSet(null); }
 
     public boolean xiaoMusePictures() {
@@ -524,7 +574,7 @@ public final class BridgeService extends Service {
         if(XiaoRadio.parse(id)>=0)value=id;
         else if("study-next".equals(id))value=xiaoStudyNext();
         if(value==null)return false;
-        nextPicture.set(null);nextClip.set(null);nextTrack.set(value);
+        nextPicture.set(null);cancelCast();nextTrack.set(value);
         return true;
     }
     private static final okhttp3.OkHttpClient TV_HTTP=new okhttp3.OkHttpClient.Builder()

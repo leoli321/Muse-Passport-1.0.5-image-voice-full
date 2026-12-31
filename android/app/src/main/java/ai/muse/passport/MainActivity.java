@@ -81,7 +81,7 @@ private TextView boardVolume;
     private void queueFeature(String data){
         if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先选择小智官方");return;}
         clipVersion++;
-        BridgeService.nextPicture.set(null);BridgeService.nextClip.set(null);
+        BridgeService.nextPicture.set(null);BridgeService.cancelCast();
         BridgeService.nextTrack.set(data);
         boolean sent=BridgeService.castXiaoNow();
         notice(sent?"已直接投送到板子，无需再按板子按键。":"已准备好；请先连接板子，新版会自动投送。");
@@ -139,8 +139,16 @@ private TextView boardVolume;
         int[] cctv=TvLive.ofGroup(TvLive.CCTV),sat=TvLive.ofGroup(TvLive.SATELLITE);
         String[] groups={
             "央视频道（"+cctv.length+"）",
-            "卫视频道与卡通（"+sat.length+"）"};
+            "卫视频道与卡通（"+sat.length+"）","境外电视 · 官方网页（凤凰卫视等）"};
         new AlertDialog.Builder(this).setTitle("电视直播 · 选择分组").setItems(groups,(d,g)->{
+            if(g==2){
+                new AlertDialog.Builder(this).setTitle("官方直播网页 · 仅手机观看")
+                        .setItems(TvLive.WEB_NAMES,(dd,i)->{
+                            try{startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(TvLive.WEB_URLS[i])));}
+                            catch(android.content.ActivityNotFoundException e){notice("请安装浏览器");}
+                        }).setNegativeButton("返回",null).show();
+                return;
+            }
             int[] ids=g==0?cctv:sat;
             String[] labels=new String[ids.length];
             for(int i=0;i<ids.length;i++)labels[i]=TvLive.NAMES[ids[i]];
@@ -200,19 +208,18 @@ private TextView boardVolume;
             button.setEnabled(true);button.setText("投送电视画面到板子");
             if(!ready){notice("没有抓到电视画面，请稍后再试");return;}
             clipVersion++;
-            BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
-            BridgeService.nextClip.set(frames);BridgeService.lastPicture=frames[0];
-            boolean sent=BridgeService.castXiaoNow();
-            notice(sent?"已投送电视画面，板子会自动逐帧显示。":"已生成电视画面；请连接板子后重试。");
+            if(getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))notice(BridgeService.queueCast(frames,false));
+            else notice("请先选择小智");
             return;
         }
         int w=video.getWidth(),h=video.getHeight();
         if(w<=0||h<=0){button.setEnabled(true);button.setText("投送电视画面到板子");notice("电视画面尚未准备好");return;}
-        android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888);
+        float fit=Math.min(1f,Math.min(384f/w,256f/h));
+        android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(Math.max(1,Math.round(w*fit)),Math.max(1,Math.round(h*fit)),android.graphics.Bitmap.Config.ARGB_8888);
         android.view.PixelCopy.request(video,bmp,result->{
             if(result!=android.view.PixelCopy.SUCCESS){bmp.recycle();runOnUiThread(()->{button.setEnabled(true);button.setText("投送电视画面到板子");notice("抓取电视画面失败");});return;}
             new Thread(()->{
-                byte[] jpg=ReplyImage.fromBitmap(bmp);bmp.recycle();
+                byte[] jpg=ClipFrames.encode(bmp);bmp.recycle();
                 runOnUiThread(()->{
                     if(!button.isAttachedToWindow())return;
                     if(jpg==null){button.setEnabled(true);button.setText("投送电视画面到板子");notice("电视画面编码失败");return;}
@@ -284,7 +291,7 @@ private TextView boardVolume;
         String[] facts={"鱼鳃通过水流进行气体交换，吸收水里的溶解氧。","鱼通过身体和尾部摆动前进，鱼鳍帮助转向和平衡。","水草在有光时可以进行光合作用，昼夜都会进行呼吸作用。","离观察者越远的鱼看起来越小，这是透视效果。"};
         int[] page={0};TextView fact=text(facts[0],16,INK,true);add(box,fact,12);
         Button more=button("换一条小知识",false);more.setOnClickListener(v->fact.setText(facts[++page[0]%facts.length]));add(box,more,6);
-        Button send=button("直接投送鱼缸预览 · 10 帧",true);
+        Button send=button("投送游动鱼群 · 自动播放 3 轮",true);
         send.setOnClickListener(v->{
             int version=++clipVersion;send.setEnabled(false);
             new Thread(()->{
@@ -294,14 +301,11 @@ private TextView boardVolume;
                     if(isDestroyed()||isFinishing())return;
                     send.setEnabled(true);
                     if(version!=clipVersion||!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))return;
-                    BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
-                    BridgeService.nextClip.set(frames);BridgeService.lastPicture=frames[0];
-                    boolean sent=BridgeService.castXiaoNow();
-                    notice(sent?"已直接投送鱼缸预览，板子会自动逐帧显示。":"已生成预览；请先连接板子，新版会自动投送。");
+                    notice(BridgeService.queueCast(frames,true));
                 });
             },"ReefPreview").start();
         });add(box,send,8);
-        add(box,text("手机实时动画。板端需要支持多帧预览的固件，旧固件只显示首帧。",13,MUTED,false),10);
+        add(box,text("板端每轮 12 帧，旧版固件按轮询逐图显示。可在小智页面停止投送。",13,MUTED,false),10);
         sheet("浅海鱼缸",box);
     }
     private void refreshMedia(boolean xiao){
@@ -403,8 +407,9 @@ private TextView boardVolume;
         settingsState.setText(BridgeService.sdkSettingsStatus);
         settings.setEnabled(BridgeService.sdkSettingsSupported && !BridgeService.sdkSettingsPending);
         boolean xiao=getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false);
-        xiaoStateText.setText((BridgeService.nextPicture.get()!=null || BridgeService.nextClip.get()!=null) && xiao
-                ? "图片已准备，投送后板子会自动显示" : BridgeService.xiaoState);
+        String cast=BridgeService.castStatus();
+        xiaoStateText.setText(xiao && !cast.isEmpty()?cast:
+                xiao && BridgeService.nextPicture.get()!=null?"图片已准备":BridgeService.xiaoState);
         xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
         reloadXiao.setEnabled(BridgeService.passportLinked);
         refreshMedia(xiao);
@@ -460,7 +465,7 @@ private TextView boardVolume;
         b.setBackgroundTintList(android.content.res.ColorStateList.valueOf(active?PURPLE:0xffeee7f8));
     }
     private void chooseTarget(boolean xiao) {
-        if(!xiao){clipVersion++;BridgeService.nextTrack.set(null);stopPhone("已停止");}
+        if(!xiao){BridgeService.cancelCast();clipVersion++;BridgeService.nextTrack.set(null);stopPhone("已停止");}
         getSharedPreferences("passport_ai",0).edit().putBoolean("xiaozhi",xiao).apply();
         paintTarget(targetMuse,!xiao);paintTarget(targetXiao,xiao);
         xiaoPanel.setVisibility(xiao?View.VISIBLE:View.GONE);
@@ -494,7 +499,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.45",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.46",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -555,7 +560,7 @@ private TextView boardVolume;
         fish.setOnClickListener(v->aquarium());add(xiaoPanel,fish,6);
         Button radio=button("网络直播 · 广播 / 电视",false);
         radio.setOnClickListener(v->radioDialog());add(xiaoPanel,radio,6);
-        Button tv=button("电视直播 · 央视与卫视（53 频道）",false);
+        Button tv=button("电视直播 · 央视、卫视与境外",false);
         tv.setOnClickListener(v->tvMenu());add(xiaoPanel,tv,6);
         Button speaker=button("设置板子音量",false);
         speaker.setOnClickListener(v->changeBoardVolume());add(xiaoPanel,speaker,6);
@@ -570,7 +575,7 @@ private TextView boardVolume;
             if(chosen.isEmpty())return;
             stopPhone("已停止");
             BridgeService.nextPicture.set(null);
-            BridgeService.nextClip.set(null);
+            BridgeService.cancelCast();
             BridgeService.nextTrack.set(chosen);
             boolean sent=BridgeService.castXiaoNow();
             boardStatus.setText(sent?"已直接投送，无需按板子按键":"已准备，连接板子后自动投送");
@@ -620,18 +625,18 @@ private TextView boardVolume;
         add(xiaoPanel,pick,6);
         Button cancelPicture=button("取消待发图片",false);
         cancelPicture.setOnClickListener(v->{clipVersion++;
-            BridgeService.nextClip.set(null);
+            BridgeService.cancelCast();
             BridgeService.nextPicture.set(null);
             Toast.makeText(this,"已取消",Toast.LENGTH_SHORT).show();
         });
-        Button clip=button("选择视频 · 手机播放",false);
+        Button clip=button("选择视频 · 自动压缩并投送",false);
         clip.setOnClickListener(v->{
             try{startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE),42);}
             catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
         });
         add(xiaoPanel,clip,6);
-        add(xiaoPanel,text("截取前 6 秒，最多 12 帧，无声。选择后自动投送板子，新固件逐帧显示，旧固件显示首帧。",13,MUTED,false),6);
-        cancelPicture.setText("取消待发图片或视频");
+        add(xiaoPanel,text("前 6 秒压缩为 12 帧无声动画，最多 54 KB。板子空闲时自动播放，旧固件逐图显示。",13,MUTED,false),6);
+        cancelPicture.setText("停止投送 · 取消图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
         add(xiaoPanel,text("小智回复带有公开 HTTPS 图片或音频直链时，手机会下载并转给板子。只有文字时仍会朗读。\n在小智控制台选择这台 Passport 绑定的智能体，切换可用模型并保存。回到此页重新连接小智，下一次对话使用控制台配置。",14,MUTED,false),6);
@@ -798,7 +803,7 @@ private TextView boardVolume;
     }
     private void queuePicture(byte[] jpeg) {
         clipVersion++;
-        if(jpeg!=null){BridgeService.nextClip.set(null);BridgeService.nextTrack.set(null);BridgeService.lastPicture=jpeg;}
+        if(jpeg!=null){BridgeService.cancelCast();BridgeService.nextTrack.set(null);BridgeService.lastPicture=jpeg;}
         BridgeService.nextPicture.set(jpeg);
         boolean sent=jpeg==null?false:BridgeService.castXiaoNow();
         Toast.makeText(this,jpeg==null?"图片读取失败，请选择 8 MB 以内的图片":(sent?"已直接投送图片，板子会自动显示":"已准备好，连接板子后自动投送"),Toast.LENGTH_LONG).show();
@@ -837,7 +842,7 @@ private TextView boardVolume;
         if(request==42 && result==RESULT_OK && data!=null && data.getData()!=null){
             android.net.Uri uri=data.getData();
             if(!"content".equals(uri.getScheme()))return;
-            videoDialog(uri);
+            prepareClip(uri);
             return;
         }
         handleSelection(request,result,data);
@@ -851,12 +856,8 @@ private TextView boardVolume;
                 if("file".equals(uri.getScheme()))new java.io.File(uri.getPath()).delete();
                 runOnUiThread(()->{
                     if(isDestroyed()||isFinishing()||batch!=clipVersion)return;
-                    if(clip!=null){
-                        BridgeService.nextPicture.set(null);BridgeService.nextTrack.set(null);
-                        BridgeService.nextClip.set(clip);BridgeService.lastPicture=clip[0];
-                    }
-                    boolean sent=clip!=null && BridgeService.castXiaoNow();
-                    Toast.makeText(this,clip==null?"视频读取失败":(sent?"已直接投送 "+clip.length+" 帧，板子会自动显示":"已准备 "+clip.length+" 帧，连接板子后自动投送"),Toast.LENGTH_LONG).show();
+                    if(getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false))
+                        notice(BridgeService.queueCast(clip,false));
                 });
             },"ClipFrames").start();
     }

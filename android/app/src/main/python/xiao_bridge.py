@@ -7,7 +7,103 @@ from urllib.parse import parse_qs, urlsplit
 from passport_bridge import Bridge as MuseBridge, ERROR, READY, OPEN, DATA, CANCEL, RESPONSE
 
 
+class BoardCast:
+    """Serve local video through the Passport idle watcher, without a voice turn."""
+    def __init__(self):
+        self.token = self.seq = self.index = self.done = self.cycle = 0
+        self.frames = ()
+        self.prime = False
+        self.multi = False
+        self.activity = 0
+
+    def load(self, cb, token):
+        frames = cb.boardFrames(token)
+        if frames is None or len(frames) != 12:
+            return False
+        frames = tuple(bytes(f) for f in frames)
+        if any(not (0 < len(f) <= 4608) for f in frames):
+            return False
+        self.token, self.frames = token, frames
+        self.index = self.seq = self.done = self.cycle = 0
+        self.multi = False
+        self.rounds = 3 if cb.boardReef(token) else 1
+        self.activity = asyncio.get_running_loop().time()
+        return True
+
+    async def history(self, bridge, identifier, query):
+        cb = bridge.callbacks
+        try:
+            after = int(query["after_seq"][0])
+            if not 0 <= after < 1 << 53:
+                raise ValueError()
+        except (ValueError, IndexError):
+            await bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 400, 1)))
+            return
+        now = asyncio.get_running_loop().time()
+        rows = []
+        if self.prime:
+            # The first empty page after the marker arms the firmware watcher.
+            self.prime = False
+            await bridge._respond(identifier, b'{"ok":true,"result":{"chat_events":[],"agent_busy":false}}')
+            return
+        if self.seq and after >= self.seq and self.done == len(self.frames):
+            if self.cycle + 1 < self.rounds:
+                self.cycle += 1
+                self.seq = self.index = self.done = 0
+            else:
+                cb.boardEnd(self.token, "板子已取完全部压缩帧")
+                self.frames = ()
+        elif self.seq and after >= self.seq and now - self.activity >= 2.5:
+            if not self.multi and self.done == self.index + 1:
+                # Old single-picture firmware never asks for f=1. Advance one
+                # still per idle poll, never replace an unfinished transfer.
+                self.index += 1
+                self.seq = 0
+            elif now - self.activity > 15:
+                cb.boardEnd(self.token, "板子取帧超时，请检查连接后重新投送")
+                self.frames = ()
+        if self.frames and not self.seq:
+            # Keep the 0x15a tag and 12-frame count even after a longer clip.
+            base = (0x15a << 40) | (12 << 32)
+            self.seq = max(base + (self.token & 0xffffff), after + 1)
+            if self.seq >= base + (1 << 32):
+                cb.boardEnd(self.token, "板子游标已过期，请重新连接")
+                self.frames = ()
+            self.activity = now
+        if self.frames and self.seq and after < self.seq:
+            # No message_id: do not trigger TTS or block the JPEG decoder.
+            rows = [dict(seq=self.seq, event_name="message.assistant",
+                         display_text="Aquarium" if self.rounds > 1 else "Video",
+                         display_text_ready=True, image=True)]
+        page = {"ok": True, "result": {"chat_events": rows, "agent_busy": False}}
+        await bridge._respond(identifier, json.dumps(page).encode())
+
+    async def picture(self, bridge, identifier, query):
+        try:
+            offset = int(query.get("off", ["0"])[0])
+            size = int(query.get("n", ["1800"])[0])
+            frame = int(query.get("f", ["0"])[0])
+            index = frame + self.index
+            if (not self.frames or frame < 0 or index >= len(self.frames)
+                    or not 0 < size <= 1800 or not 0 <= offset <= len(self.frames[index])
+                    or bridge.callbacks.boardToken() != self.token):
+                raise ValueError()
+        except (ValueError, IndexError):
+            await bridge.responses.put((RESPONSE, identifier, struct.pack("<hB", 404, 1)))
+            return
+        jpeg = self.frames[index]
+        self.activity = asyncio.get_running_loop().time()
+        self.multi |= frame > 0
+        await bridge._respond(identifier, jpeg[offset:offset + size])
+        if offset + size >= len(jpeg):
+            if index == self.done:
+                self.done += 1
+            bridge.callbacks.boardProgress(self.token, self.done, self.cycle + 1, self.index > 0)
+
+
 class Bridge(MuseBridge):
+    _cast = None
+
     def __init__(self, *args, **kwargs):
         self._board_ready = False
         self._muse_ready = False
@@ -113,6 +209,31 @@ class Bridge(MuseBridge):
             request = json.loads(data)
             path = request.get("path", "")
             local = path.partition("?")[0]
+            if self._cast is None:
+                self._cast = BoardCast()
+            cast = self._cast
+            if local == "/chat/stream" and request.get("verb") == "POST" and cast.frames:
+                self.callbacks.boardEnd(cast.token, "开始对话，已停止投送")
+                cast.frames = ()
+            if local in ("/chat/history", "/passport/image") and request.get("verb") == "GET":
+                query = parse_qs(urlsplit(path).query)
+                if local == "/passport/image" and cast.frames and cast.seq and query.get("id") == [str(cast.seq)]:
+                    if not self.xiao.enabled():
+                        cast.frames = ()
+                    return await cast.picture(self, identifier, query)
+                if local == "/chat/history" and query.get("mirror") == ["1"]:
+                    if "after_seq" not in query:
+                        cast.prime = True
+                    elif self.xiao.enabled() and hasattr(self.callbacks, "boardToken"):
+                        token = self.callbacks.boardToken()
+                        if token and not self.xiao.busy():
+                            if token != cast.token and not cast.load(self.callbacks, token):
+                                self.callbacks.boardEnd(token, "压缩帧异常，请重新投送")
+                            elif cast.frames:
+                                return await cast.history(self, identifier, query)
+                        if not token:
+                            cast.frames = ()
+                        cast.prime = False
             if local == "/passport/tool":
                 if request.get("verb") != "GET":
                     raise ValueError("Local endpoints require GET")

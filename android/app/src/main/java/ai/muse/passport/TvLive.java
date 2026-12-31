@@ -4,6 +4,10 @@ import java.util.Locale;
 
 /** Curated public CCTV / satellite / cartoon channels, verified 2026-12-30. */
 final class TvLive {
+    // Keep official web players separate from the playable stream indexes.
+    static final String[] WEB_NAMES={"凤凰卫视 · 凤凰秀直播与回放","香港 TVB 无线新闻","香港 Now 332 新闻台","新加坡 CNA 新闻"};
+    static final String[] WEB_URLS={"https://www.fengshows.com/live","https://news.tvb.com/tc/live/C",
+            "https://news.now.com/home/live","https://www.channelnewsasia.com/watch"};
     static final int CCTV = 0, SATELLITE = 1, WORLD = 2;
     static final String[] NAMES = {
         "CCTV-1 综合",
