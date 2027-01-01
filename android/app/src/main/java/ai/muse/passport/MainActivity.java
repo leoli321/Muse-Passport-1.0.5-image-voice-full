@@ -8,6 +8,7 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.*;
 import android.view.*;
@@ -20,6 +21,7 @@ import java.util.*;
 @SuppressWarnings("MissingPermission")
 public final class MainActivity extends Activity {
     private static final int INK=0xff251d35, MUTED=0xff786c87, PURPLE=0xff7551bf;
+    private static final String PREF_CAST_SOUND="cast_sound_on", PREF_CAST_QUALITY="cast_quality_v2";
     private final Handler tick=new Handler(Looper.getMainLooper());
     private TextView state,deviceName,stateHint,settingsState;
     private TextView xiaoStateText,xiaoSourcesText,xiaoReplyText;
@@ -147,14 +149,18 @@ private TextView boardVolume;
                     .setItems(labels,(dd,i)->tvDialog(ids[i],false)).setNegativeButton("返回",null).show();
         }).setNegativeButton("关闭",null).show();
     }
-    private AlertDialog tvPlayer;
+    private Dialog tvPlayer;
+    private boolean tvFullscreen;
     private final class TvSource implements Runnable {
-        final int channel;final VideoView video;final AlertDialog dialog;int index;
-        TvSource(int channel,VideoView video,AlertDialog dialog){this.channel=channel;this.video=video;this.dialog=dialog;}
+        final int channel;final VideoView video;final Dialog dialog;final TextView title,fullTitle;int index;
+        TvSource(int channel,VideoView video,Dialog dialog,TextView title,TextView fullTitle){
+            this.channel=channel;this.video=video;this.dialog=dialog;this.title=title;this.fullTitle=fullTitle;
+        }
         void start(){
             Map<String,String> headers=new HashMap<>();
             headers.put("User-Agent",TvLive.NEEDS_UA[channel]?TvLive.UA:"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36");
-            dialog.setTitle("手机电视 · "+TvLive.NAMES[channel]+(index>0?" · 备用源":""));
+            String label="手机电视 · "+TvLive.NAMES[channel]+(index>0?" · 备用源":"");
+            title.setText(label);fullTitle.setText(label);
             try{video.setVideoURI(android.net.Uri.parse(TvLive.URLS[channel][index]),headers);}
             catch(Exception e){next();return;}
             tick.removeCallbacks(this);
@@ -167,49 +173,215 @@ private TextView boardVolume;
         }
         @Override public void run(){if(dialog.isShowing()&&!video.isPlaying())next();}
     }
+    private Button overlayButton(String value){
+        Button b=new Button(this);b.setText(value);b.setAllCaps(false);b.setTextSize(14);b.setTextColor(Color.WHITE);
+        b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(dp(40));
+        b.setPadding(dp(14),0,dp(14),0);b.setBackground(background(0x55ffffff,18));
+        return b;
+    }
     private void tvDialog(int channel,boolean autoCast){
         if(tvPlayer!=null)tvPlayer.dismiss();
         stopPhone("电视直播");
-        VideoView video=new VideoView(this);
-        FrameLayout frame=new FrameLayout(this);
-        frame.setBackgroundColor(Color.BLACK);
-        frame.setMinimumHeight(dp(220));
-        frame.addView(video,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
+        final boolean[] fullscreen={false};
+        FitVideoView video=new FitVideoView(this);
+        android.media.AudioAttributes.Builder tvAudio=new android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE);
+        if(Build.VERSION.SDK_INT>=29)tvAudio.setAllowedCapturePolicy(android.media.AudioAttributes.ALLOW_CAPTURE_BY_ALL);
+        video.setAudioAttributes(tvAudio.build());
+        FrameLayout videoBox=new FrameLayout(this);
+        videoBox.setBackgroundColor(Color.BLACK);
+        videoBox.addView(video,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
         MediaController controls=new MediaController(this);
         video.setMediaController(controls);
         controls.setAnchorView(video);
-        LinearLayout panel=new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.addView(frame,new LinearLayout.LayoutParams(-1,-2));
-        panel.addView(clarityRow());
+
+        FrameLayout wrapper=new FrameLayout(this);
+        wrapper.setBackgroundColor(Color.TRANSPARENT);
+        wrapper.setPadding(dp(8),dp(8),dp(8),dp(8));
+
+        LinearLayout content=new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setBackground(background(Color.WHITE,20));
+        content.setPadding(dp(18),dp(12),dp(18),dp(12));
+        wrapper.addView(content,new FrameLayout.LayoutParams(-1,-2));
+
+        LinearLayout head=new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title=text("手机电视 · "+TvLive.NAMES[channel],18,INK,true);
+        head.addView(title,new LinearLayout.LayoutParams(0,-2,1f));
+        Button full=button("全屏",false);
+        full.setTextSize(14);full.setMinWidth(0);full.setMinimumWidth(0);full.setPadding(dp(14),0,dp(14),0);
+        head.addView(full,new LinearLayout.LayoutParams(-2,dp(44)));
+        content.addView(head,new LinearLayout.LayoutParams(-1,-2));
+
+        content.addView(videoBox,new LinearLayout.LayoutParams(-1,dp(200)));
+        View clarity=clarityRow();content.addView(clarity);
         CheckBox sound=new CheckBox(this);
-        sound.setText("声音也投到板子（实验 · 每次投送需系统授权）");
-        sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false));
-        panel.addView(sound);
-        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机电视 · "+TvLive.NAMES[channel])
-                .setView(panel).setNegativeButton("关闭",null)
-                .setNeutralButton("投送到板子",null).create();
+        sound.setText("声音也投到板子（首次会弹出系统音频授权）");
+        sound.setTextColor(INK);sound.setTextSize(14);
+        sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean(PREF_CAST_SOUND,true));
+        content.addView(sound,new LinearLayout.LayoutParams(-1,-2));
+
+        LinearLayout footer=new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        Button close=button("关闭",false);
+        Button cast=button("投送到板子",false);
+        footer.addView(close,new LinearLayout.LayoutParams(0,dp(48),1f));
+        LinearLayout.LayoutParams castLp=new LinearLayout.LayoutParams(0,dp(48),1f);castLp.leftMargin=dp(8);
+        footer.addView(cast,castLp);
+        content.addView(footer,new LinearLayout.LayoutParams(-1,-2));
+
+        LinearLayout fullBar=new LinearLayout(this);
+        fullBar.setOrientation(LinearLayout.HORIZONTAL);
+        fullBar.setGravity(Gravity.CENTER_VERTICAL);
+        fullBar.setBackgroundColor(0x99000000);
+        fullBar.setPadding(dp(12),dp(8),dp(12),dp(8));
+        fullBar.setVisibility(View.GONE);
+        TextView fullTitle=text("手机电视 · "+TvLive.NAMES[channel],16,Color.WHITE,true);
+        fullBar.addView(fullTitle,new LinearLayout.LayoutParams(0,-2,1f));
+        Button fullSound=overlayButton(sound.isChecked()?"声音：开":"声音：关");
+        LinearLayout.LayoutParams soundLp=new LinearLayout.LayoutParams(-2,dp(40));soundLp.rightMargin=dp(8);
+        fullBar.addView(fullSound,soundLp);
+        Button fullCast=overlayButton("投送");
+        fullBar.addView(fullCast,new LinearLayout.LayoutParams(-2,dp(40)));
+        LinearLayout.LayoutParams exitLp=new LinearLayout.LayoutParams(-2,dp(40));exitLp.leftMargin=dp(8);
+        Button exitFull=overlayButton("退出全屏");
+        fullBar.addView(exitFull,exitLp);
+        wrapper.addView(fullBar,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
+
+        Dialog dialog=new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(wrapper);
         tvPlayer=dialog;
-        TvSource source=new TvSource(channel,video,dialog);
-        LiveCast[] live=castButton(dialog,video);
+        TvSource source=new TvSource(channel,video,dialog,title,fullTitle);
+        LiveCast[] live={null};
+        Runnable toggleCast=()->{
+            if(live[0]!=null&&!live[0].closed){live[0].close();return;}
+            startTvCast(video,live,cast,fullCast);
+        };
+        cast.setOnClickListener(v->toggleCast.run());
+        fullCast.setOnClickListener(v->toggleCast.run());
+        fullSound.setOnClickListener(v->sound.setChecked(!sound.isChecked()));
+        close.setOnClickListener(v->dialog.dismiss());
+
+        Runnable exitFullscreen=()->{
+            if(!fullscreen[0])return;
+            fullscreen[0]=false;
+            tvFullscreen=false;
+            fullBar.setVisibility(View.GONE);
+            head.setVisibility(View.VISIBLE);
+            footer.setVisibility(View.VISIBLE);
+            clarity.setVisibility(View.VISIBLE);
+            sound.setVisibility(View.VISIBLE);
+            wrapper.setPadding(dp(8),dp(8),dp(8),dp(8));
+            wrapper.setLayoutParams(new FrameLayout.LayoutParams(-1,-2));
+            content.setPadding(dp(18),dp(12),dp(18),dp(12));
+            content.setBackground(background(Color.WHITE,20));
+            content.setLayoutParams(new FrameLayout.LayoutParams(-1,-2));
+            videoBox.setLayoutParams(new LinearLayout.LayoutParams(-1,dp(200)));
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            Window window=dialog.getWindow();
+            if(window!=null){
+                window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+                window.setLayout(-1,-2);
+                if(Build.VERSION.SDK_INT>=28){
+                    WindowManager.LayoutParams wl=window.getAttributes();
+                    wl.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                    window.setAttributes(wl);
+                }
+                if(Build.VERSION.SDK_INT>=30){
+                    window.setDecorFitsSystemWindows(true);
+                    WindowInsetsController wic=window.getInsetsController();
+                    if(wic!=null)wic.show(WindowInsets.Type.systemBars());
+                }else{
+                    window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+                }
+            }
+            videoBox.requestLayout();video.requestLayout();
+        };
+        full.setOnClickListener(v->{
+            if(fullscreen[0])return;
+            fullscreen[0]=true;
+            tvFullscreen=true;
+            fullBar.setVisibility(View.VISIBLE);
+            head.setVisibility(View.GONE);
+            footer.setVisibility(View.GONE);
+            clarity.setVisibility(View.GONE);
+            sound.setVisibility(View.GONE);
+            wrapper.setPadding(0,0,0,0);
+            wrapper.setLayoutParams(new FrameLayout.LayoutParams(-1,-1));
+            content.setPadding(0,0,0,0);
+            content.setBackgroundColor(Color.BLACK);
+            content.setLayoutParams(new FrameLayout.LayoutParams(-1,-1));
+            videoBox.setLayoutParams(new LinearLayout.LayoutParams(-1,0,1f));
+            fullBar.setPadding(dp(28),dp(8),dp(28),dp(8));
+            // A phone held in portrait still gets a wide full-screen video: rotate the dialog to landscape.
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            Window window=dialog.getWindow();
+            if(window!=null){
+                window.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+                window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                window.setLayout(-1,-1);
+                if(Build.VERSION.SDK_INT>=28){
+                    WindowManager.LayoutParams wl=window.getAttributes();
+                    wl.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    window.setAttributes(wl);
+                }
+                if(Build.VERSION.SDK_INT>=30){
+                    window.setDecorFitsSystemWindows(false);
+                    WindowInsetsController wic=window.getInsetsController();
+                    if(wic!=null){
+                        wic.hide(WindowInsets.Type.systemBars());
+                        wic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    }
+                }else{
+                    window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|
+                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+                }
+            }
+            videoBox.requestLayout();video.requestLayout();
+        });
+        exitFull.setOnClickListener(v->exitFullscreen.run());
+        dialog.setOnKeyListener((d,keyCode,event)->{
+            if(keyCode==KeyEvent.KEYCODE_BACK&&fullscreen[0]){
+                if(event.getAction()==KeyEvent.ACTION_UP)exitFullscreen.run();
+                return true;
+            }
+            return false;
+        });
+
         sound.setOnCheckedChangeListener((v,on)->{
-            getSharedPreferences("passport_ai",0).edit().putBoolean("cast_sound",on).apply();
+            getSharedPreferences("passport_ai",0).edit().putBoolean(PREF_CAST_SOUND,on).apply();
+            fullSound.setText(on?"声音：开":"声音：关");
             if(on && live[0]!=null && !live[0].closed)startCastAudio();
             else if(!on)stopCastAudio();
         });
         dialog.setOnDismissListener(d->{
             if(tvPlayer==dialog)tvPlayer=null;
+            tvFullscreen=false;
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
             if(live[0]!=null)live[0].close();
             tick.removeCallbacks(source);controls.hide();video.stopPlayback();
         });
         dialog.show();
+        Window dialogWindow=dialog.getWindow();
+        if(dialogWindow!=null){
+            dialogWindow.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            dialogWindow.setLayout(-1,-2);
+        }
         boolean[] requested={autoCast};
         video.setOnPreparedListener(mp->{
             if(!dialog.isShowing())return;
+            video.setVideoSize(mp.getVideoWidth(),mp.getVideoHeight());
             video.start();
             if(requested[0]){
                 requested[0]=false;
-                startCast(dialog,video,live);
+                startTvCast(video,live,cast,fullCast);
             }
         });
         video.setOnCompletionListener(mp->{if(dialog.isShowing())source.next();});
@@ -226,7 +398,7 @@ private TextView boardVolume;
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(24),dp(8),dp(24),0);
         final int[] quality={Math.max(0,Math.min(ClipFrames.CLARITY.length-1,
-                getSharedPreferences("passport_ai",0).getInt("cast_quality",2)))};
+                getSharedPreferences("passport_ai",0).getInt(PREF_CAST_QUALITY,ClipFrames.CLARITY.length-1)))};
         TextView label=text(qualityText(quality[0]),14,INK,false);
         box.addView(label,new LinearLayout.LayoutParams(-1,-2));
         SeekBar clarity=new SeekBar(this);
@@ -236,10 +408,10 @@ private TextView boardVolume;
             public void onProgressChanged(SeekBar b,int n,boolean user){
                 quality[0]=n;
                 label.setText(qualityText(n));
-                if(user)getSharedPreferences("passport_ai",0).edit().putInt("cast_quality",n).apply();
+                if(user)getSharedPreferences("passport_ai",0).edit().putInt(PREF_CAST_QUALITY,n).apply();
             }
             public void onStartTrackingTouch(SeekBar b){}
-            public void onStopTrackingTouch(SeekBar b){getSharedPreferences("passport_ai",0).edit().putInt("cast_quality",quality[0]).apply();}
+            public void onStopTrackingTouch(SeekBar b){getSharedPreferences("passport_ai",0).edit().putInt(PREF_CAST_QUALITY,quality[0]).apply();}
         });
         box.addView(clarity);
         return box;
@@ -257,7 +429,14 @@ private TextView boardVolume;
         if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先切换到小智模式");return;}
         live[0]=new LiveCast(video,dialog.getButton(AlertDialog.BUTTON_NEUTRAL));
         live[0].run();
-        if(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false))startCastAudio();
+        if(getSharedPreferences("passport_ai",0).getBoolean(PREF_CAST_SOUND,true))startCastAudio();
+    }
+    private void startTvCast(VideoView video,LiveCast[] live,Button... buttons){
+        if(!BridgeService.passportLinked){notice("请先连接 Passport");return;}
+        if(!getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)){notice("请先切换到小智模式");return;}
+        live[0]=new LiveCast(video,buttons);
+        live[0].run();
+        if(getSharedPreferences("passport_ai",0).getBoolean(PREF_CAST_SOUND,true))startCastAudio();
     }
     private CastAudio castAudio;
     private volatile boolean audioPump;
@@ -293,15 +472,15 @@ private TextView boardVolume;
      * drops stale frames instead of building latency on slow BLE links. */
     private final class LiveCast implements Runnable {
         final VideoView video;
-        final Button button;
+        final Button[] buttons;
         final int version;
         final java.util.concurrent.ExecutorService worker=java.util.concurrent.Executors.newSingleThreadExecutor();
         boolean closed;
         long token;
         int misses;
-        LiveCast(VideoView v,Button b){
-            video=v;button=b;version=++clipVersion;
-            button.setText("停止投送");
+        LiveCast(VideoView v,Button... b){
+            video=v;buttons=b;version=++clipVersion;
+            for(Button x:buttons)if(x!=null)x.setText("停止投送");
         }
         void close(){
             if(closed)return;
@@ -310,7 +489,7 @@ private TextView boardVolume;
             worker.shutdown();
             if(token!=0)BridgeService.stopLive(token);
             stopCastAudio();
-            button.setText("投送到板子");
+            for(Button x:buttons)if(x!=null)x.setText("投送到板子");
         }
         void next(boolean ok){
             if(closed)return;
@@ -320,17 +499,25 @@ private TextView boardVolume;
         }
         @Override public void run(){
             if(closed)return;
-            if(!BridgeService.passportLinked||version!=clipVersion||!button.isAttachedToWindow()||
+            boolean attached=false;
+            for(Button x:buttons)if(x!=null&&x.isAttachedToWindow())attached=true;
+            if(!BridgeService.passportLinked||version!=clipVersion||!attached||
                     !getSharedPreferences("passport_ai",0).getBoolean("xiaozhi",false)||
                     (token!=0&&!BridgeService.isLive(token))){close();return;}
             int w=video.getWidth(),h=video.getHeight();
             if(!video.isPlaying()){tick.postDelayed(this,300);return;}
             if(w<1||h<1){next(false);return;}
             final int quality=Math.max(0,Math.min(ClipFrames.CLARITY.length-1,
-                    getSharedPreferences("passport_ai",0).getInt("cast_quality",2)));
-            float fit=Math.min((float)ClipFrames.clarityWidth(quality)/w,(float)ClipFrames.clarityHeight(quality)/h);
+                    getSharedPreferences("passport_ai",0).getInt(PREF_CAST_QUALITY,ClipFrames.CLARITY.length-1)));
+            int qw=ClipFrames.clarityWidth(quality),qh=ClipFrames.clarityHeight(quality);
+            float fit=Math.min((float)qw/w,(float)qh/h);
+            int tw=Math.max(1,Math.round(w*fit)),th=Math.max(1,Math.round(h*fit));
+            // Capture at up to 2x the tiny board frame, then let ClipFrames do a
+            // filtered two-step downscale; this keeps channel logos and subtitles readable.
+            float hi=Math.min(2f,Math.min(480f/tw,320f/th));
+            if(hi<1.2f)hi=1f;
             android.graphics.Bitmap bmp=android.graphics.Bitmap.createBitmap(
-                    Math.max(1,Math.round(w*fit)),Math.max(1,Math.round(h*fit)),android.graphics.Bitmap.Config.ARGB_8888);
+                    Math.max(1,Math.round(tw*hi)),Math.max(1,Math.round(th*hi)),android.graphics.Bitmap.Config.ARGB_8888);
             try{
                 android.view.PixelCopy.request(video,bmp,result->{
                     if(closed||result!=android.view.PixelCopy.SUCCESS){bmp.recycle();next(false);return;}
@@ -379,31 +566,86 @@ private TextView boardVolume;
             reader.speak(content,0,null,"card");
         }));
     }
+    private static long speechEstimateMs(String content,boolean english){
+        if(content==null)return 0;
+        long units=0;
+        for(int i=0;i<content.length();i++)units+=content.charAt(i)>127?2:1;
+        return english?units*90:units*120;
+    }
     private void study(int subject){
         java.util.List<String[]> deck=StudyDeck.cards(subject);
         SharedPreferences prefs=getSharedPreferences("xz_cards",0);
+        SharedPreferences appPrefs=getSharedPreferences("passport_ai",0);
         int[] at={Math.floorMod(prefs.getInt("page"+subject,0),deck.size())};
+        final boolean[] auto={appPrefs.getBoolean("study_auto",false)};
+        final int[] gap={Math.max(3,Math.min(60,appPrefs.getInt("study_auto_gap",8)))};
+        final int[] autoToken={0};
+        final AlertDialog[] dialogRef={null};
+        final Runnable[] autoNext={null},autoPlay={null};
         LinearLayout box=group();
         TextView meta=text("",14,PURPLE,true),q=text("",20,INK,true),a=text("",16,INK,false);
         add(box,meta,12);add(box,q,14);add(box,a,15);
-        Button answer=button("查看解析",true),speak=button(subject==1?"听英文，跟读练习":"朗读本卡",false);
+        Button answer=button("查看解析",true),speak=button(subject==1?"读英文":"朗读本卡",false);
+        Button autoButton=button("自动播放："+(auto[0]?"开":"关"),false);
+        Button gapButton=button("间隔："+gap[0]+"秒",false);
         Button next=button("下一张",false),send=button("发到板子",false),star=button("加入复习",false),review=button("复习标记题",false);
-        for(Button b:new Button[]{answer,speak,send,next,star,review})add(box,b,6);
+        for(Button b:new Button[]{answer,speak,autoButton,gapButton,send,next,star,review})add(box,b,6);
         Runnable repaint=()->{
             String[] row=deck.get(at[0]);
+            boolean word=subject==1&&(row[3]==null||row[3].isEmpty());
             meta.setText((at[0]+1)+" / "+deck.size()+"     "+row[1]);
-            q.setText(row[2]);a.setText(row[3]);a.setVisibility(View.GONE);answer.setText("查看解析");
+            q.setText(row[2]);q.setTextSize(word?30:20);
+            a.setText(row[3]==null?"":row[3]);a.setVisibility(View.GONE);
+            answer.setVisibility(word?View.GONE:View.VISIBLE);answer.setText("查看解析");
             star.setText(prefs.getBoolean(subject+"_"+at[0],false)?"移出复习":"加入复习");
             prefs.edit().putInt("page"+subject,at[0]).apply();
         };
         repaint.run();
+        autoPlay[0]=()->{
+            if(!auto[0]||dialogRef[0]==null||!dialogRef[0].isShowing())return;
+            final int my=++autoToken[0];
+            String[] row=deck.get(at[0]);
+            if(subject!=1){a.setVisibility(View.VISIBLE);answer.setText("隐藏解析");}
+            String content=row[2]+(subject!=1&&row[3]!=null&&!row[3].isEmpty()?"。"+row[3]:"");
+            readCard(content,subject==1);
+            long delay=Math.max(gap[0]*1000L,speechEstimateMs(content,subject==1)+1200);
+            tick.postDelayed(()->{
+                if(auto[0]&&my==autoToken[0]&&dialogRef[0]!=null&&dialogRef[0].isShowing())autoNext[0].run();
+            },delay);
+        };
+        autoNext[0]=()->{
+            if(!auto[0]||dialogRef[0]==null||!dialogRef[0].isShowing())return;
+            at[0]=(at[0]+1)%deck.size();
+            repaint.run();
+            autoPlay[0].run();
+        };
         answer.setOnClickListener(v->{boolean show=a.getVisibility()!=View.VISIBLE;a.setVisibility(show?View.VISIBLE:View.GONE);answer.setText(show?"隐藏解析":"查看解析");});
-        speak.setOnClickListener(v->readCard(q.getText().toString()+(subject!=1&&a.getVisibility()==View.VISIBLE?"。"+a.getText():""),subject==1));
+        speak.setOnClickListener(v->{if(auto[0])autoPlay[0].run();else readCard(q.getText().toString()+(subject!=1&&a.getVisibility()==View.VISIBLE?"。"+a.getText():""),subject==1);});
+        autoButton.setOnClickListener(v->{
+            auto[0]=!auto[0];
+            appPrefs.edit().putBoolean("study_auto",auto[0]).apply();
+            autoButton.setText("自动播放："+(auto[0]?"开":"关"));
+            autoToken[0]++;
+            if(auto[0])autoPlay[0].run();
+            else if(reader!=null)stopPhone("已停止");
+        });
+        gapButton.setOnClickListener(v->{
+            final int[] choices={3,5,8,12,20,30};
+            String[] labels=new String[choices.length];
+            for(int i=0;i<choices.length;i++)labels[i]=choices[i]+" 秒";
+            new AlertDialog.Builder(this).setTitle("自动播放：两张卡之间停顿").setItems(labels,(d,i)->{
+                gap[0]=choices[i];
+                appPrefs.edit().putInt("study_auto_gap",gap[0]).apply();
+                gapButton.setText("间隔："+gap[0]+"秒");
+            }).setNegativeButton("取消",null).show();
+        });
         send.setOnClickListener(v->queueFeature("study:"+StudyDeck.SUBJECTS[subject]+" · "+q.getText()+(a.getVisibility()==View.VISIBLE?"\n"+a.getText():"")));
         star.setOnClickListener(v->{String key=subject+"_"+at[0];boolean mark=!prefs.getBoolean(key,false);prefs.edit().putBoolean(key,mark).apply();star.setText(mark?"移出复习":"加入复习");});
-        next.setOnClickListener(v->{if(reader!=null)stopPhone("已停止");at[0]=(at[0]+1)%deck.size();repaint.run();});
-        review.setOnClickListener(v->{for(int i=1;i<=deck.size();i++){int n=(at[0]+i)%deck.size();if(prefs.getBoolean(subject+"_"+n,false)){at[0]=n;repaint.run();return;}}notice("本科目还没有标记题");});
-        AlertDialog dialog=sheet(StudyDeck.SUBJECTS[subject],box);dialog.setOnDismissListener(d->{if(reader!=null)stopPhone("已停止");});
+        next.setOnClickListener(v->{autoToken[0]++;if(reader!=null)stopPhone("已停止");at[0]=(at[0]+1)%deck.size();repaint.run();if(auto[0])autoPlay[0].run();});
+        review.setOnClickListener(v->{for(int i=1;i<=deck.size();i++){int n=(at[0]+i)%deck.size();if(prefs.getBoolean(subject+"_"+n,false)){autoToken[0]++;if(reader!=null)stopPhone("已停止");at[0]=n;repaint.run();if(auto[0])autoPlay[0].run();return;}}notice("本科目还没有标记题");});
+        AlertDialog dialog=sheet(StudyDeck.SUBJECTS[subject],box);dialogRef[0]=dialog;
+        dialog.setOnDismissListener(d->{autoToken[0]++;if(reader!=null)stopPhone("已停止");});
+        if(auto[0])tick.postDelayed(()->{if(auto[0]&&dialogRef[0]!=null&&dialogRef[0].isShowing())autoPlay[0].run();},600);
     }
     private void aquarium(){
         LinearLayout box=group();
@@ -653,7 +895,7 @@ private TextView boardVolume;
         ImageView icon=new ImageView(this);icon.setImageResource(R.drawable.ic_passport_mark);icon.setContentDescription(getString(R.string.app_name));
         icon.setPadding(dp(10),dp(10),dp(10),dp(10));icon.setBackground(background(0xff241837,18));hero.addView(icon,new LinearLayout.LayoutParams(dp(60),dp(60)));
         LinearLayout title=new LinearLayout(this);title.setOrientation(LinearLayout.VERTICAL);title.setPadding(dp(16),0,0,0);
-        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.63",14,MUTED,false));hero.addView(title);add(box,hero,0);
+        title.addView(text(getString(R.string.app_name),25,INK,true));title.addView(text("Muse 与小智 · 1.0.69",14,MUTED,false));hero.addView(title);add(box,hero,0);
         add(box,text("选择对话服务，在 Passport 上按住 OK 说话。",16,MUTED,false),24);
         LinearLayout connection=card(box,24);
         add(connection,text("连接状态",13,MUTED,true),0);
@@ -970,21 +1212,25 @@ private TextView boardVolume;
     private void videoDialog(android.net.Uri uri){
         clipReading=false;
         stopPhone("视频预览");
-        VideoView video=new VideoView(this);
+        FitVideoView video=new FitVideoView(this);
+        android.media.AudioAttributes.Builder localAudio=new android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE);
+        if(Build.VERSION.SDK_INT>=29)localAudio.setAllowedCapturePolicy(android.media.AudioAttributes.ALLOW_CAPTURE_BY_ALL);
+        video.setAudioAttributes(localAudio.build());
         FrameLayout frame=new FrameLayout(this);
         frame.setBackgroundColor(Color.BLACK);
-        frame.setMinimumHeight(dp(220));
-        frame.addView(video,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
+        frame.addView(video,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
         MediaController controls=new MediaController(this);
         video.setMediaController(controls);
         controls.setAnchorView(video);
         LinearLayout videoPanel=new LinearLayout(this);
         videoPanel.setOrientation(LinearLayout.VERTICAL);
-        videoPanel.addView(frame,new LinearLayout.LayoutParams(-1,-2));
+        videoPanel.addView(frame,new LinearLayout.LayoutParams(-1,dp(200)));
         videoPanel.addView(clarityRow());
         CheckBox sound=new CheckBox(this);
-        sound.setText("声音也投到板子（实验 · 每次投送需系统授权）");
-        sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false));
+        sound.setText("声音也投到板子（首次会弹出系统音频授权）");
+        sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean(PREF_CAST_SOUND,true));
         videoPanel.addView(sound);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机预览 · 原视频")
                 .setView(videoPanel).setNegativeButton("关闭",null)
@@ -992,7 +1238,7 @@ private TextView boardVolume;
                 .setPositiveButton("前6秒短片",(d,w)->prepareClip(uri)).create();
         LiveCast[] live=castButton(dialog,video);
         sound.setOnCheckedChangeListener((v,on)->{
-            getSharedPreferences("passport_ai",0).edit().putBoolean("cast_sound",on).apply();
+            getSharedPreferences("passport_ai",0).edit().putBoolean(PREF_CAST_SOUND,on).apply();
             if(on && live[0]!=null && !live[0].closed)startCastAudio();
             else if(!on)stopCastAudio();
         });
@@ -1001,7 +1247,12 @@ private TextView boardVolume;
             if("file".equals(uri.getScheme())&&!clipReading)new java.io.File(uri.getPath()).delete();
         });
         dialog.show();
-        video.setOnPreparedListener(mp->{if(dialog.isShowing())video.start();});
+        video.setOnPreparedListener(mp->{
+            if(dialog.isShowing()){
+                video.setVideoSize(mp.getVideoWidth(),mp.getVideoHeight());
+                video.start();
+            }
+        });
         video.setOnErrorListener((mp,what,extra)->{
             if(dialog.isShowing()){
                 Toast.makeText(this,"无法播放，请选择手机支持的视频格式",Toast.LENGTH_LONG).show();
@@ -1063,6 +1314,51 @@ private TextView boardVolume;
     @Override public void onResume(){super.onResume();SpeechEngine.get(this).checkSystemVoice();tick.post(refresh);}
     @Override public void onDestroy(){if(tvPlayer!=null)tvPlayer.dismiss();stopPhone("已停止");super.onDestroy();}
     @Override public void onPause(){tick.removeCallbacks(refresh);if(picker!=null)picker.dismiss();stopScan();super.onPause();}
+    @Override public void onConfigurationChanged(android.content.res.Configuration config){
+        super.onConfigurationChanged(config);
+        // Rotating into landscape can re-show system bars on some ROMs; put the TV dialog back to full screen.
+        if(tvPlayer!=null&&tvPlayer.isShowing()&&tvFullscreen){
+            Window window=tvPlayer.getWindow();
+            if(window!=null){
+                window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                if(Build.VERSION.SDK_INT>=30){
+                    window.setDecorFitsSystemWindows(false);
+                    WindowInsetsController wic=window.getInsetsController();
+                    if(wic!=null){
+                        wic.hide(WindowInsets.Type.systemBars());
+                        wic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    }
+                }else{
+                    window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY|View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|
+                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+                }
+            }
+        }
+    }
+    /** VideoView that measures itself to the decoded video's aspect ratio inside its box. */
+    private static final class FitVideoView extends VideoView {
+        private int videoW,videoH;
+        FitVideoView(Context context){super(context);}
+        void setVideoSize(int w,int h){
+            if(w>0&&h>0&&(w!=videoW||h!=videoH)){videoW=w;videoH=h;requestLayout();}
+        }
+        @Override protected void onMeasure(int wSpec,int hSpec){
+            if(videoW<=0||videoH<=0){setMeasuredDimension(1,1);return;}
+            int maxW=MeasureSpec.getSize(wSpec),maxH=MeasureSpec.getSize(hSpec);
+            int mw=MeasureSpec.getMode(wSpec),mh=MeasureSpec.getMode(hSpec);
+            float aspect=(float)videoW/videoH;
+            int w,h;
+            if(mw==MeasureSpec.UNSPECIFIED&&mh==MeasureSpec.UNSPECIFIED){w=videoW;h=videoH;}
+            else if(mw==MeasureSpec.UNSPECIFIED){h=maxH;w=Math.round(h*aspect);}
+            else if(mh==MeasureSpec.UNSPECIFIED){w=maxW;h=Math.round(w/aspect);}
+            else if(maxW/(float)maxH>aspect){h=maxH;w=Math.round(h*aspect);}
+            else{w=maxW;h=Math.round(w/aspect);}
+            w=Math.max(1,maxW>0?Math.min(w,maxW):w);
+            h=Math.max(1,maxH>0?Math.min(h,maxH):h);
+            setMeasuredDimension(w,h);
+        }
+    }
 }
 
 

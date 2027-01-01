@@ -39,7 +39,7 @@ public final class CastAudioService extends Service {
     private static final int NOTIFICATION_ID = 7;
     private static final int FRAME_SAMPLES = 400;      // 50 ms at 8 kHz, one 200-byte ADPCM frame
     private static final int MAX_PACKETS = 24;         // 1.2 s of audio
-    private static final int[] RATES = {16000, 48000, 44100};
+    private static final int[] RATES = {48000, 44100, 16000};
     private static final Object LOCK = new Object();
     private static final ArrayDeque<byte[]> PACKETS = new ArrayDeque<>();
     private static long activeSession;
@@ -362,7 +362,10 @@ public final class CastAudioService extends Service {
         final android.media.AudioPlaybackCaptureConfiguration value;
         AudioPlaybackCaptureConfigurationCompat(MediaProjection projection) {
             value = new android.media.AudioPlaybackCaptureConfiguration.Builder(projection)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    // Match this app's own players regardless of whether their usage is
+                    // reported as MEDIA, GAME or UNKNOWN; the platform still limits capture
+                    // to those non-sensitive usages. Adding a USAGE_MEDIA filter here can
+                    // miss VideoView/MediaPlayer tracks that report USAGE_UNKNOWN.
                     .addMatchingUid(Process.myUid()).build();
         }
     }

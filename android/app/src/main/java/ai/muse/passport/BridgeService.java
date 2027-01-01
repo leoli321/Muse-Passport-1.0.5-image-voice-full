@@ -464,7 +464,7 @@ public final class BridgeService extends Service {
             this.source=source;this.url=url;this.data=data;this.video=video;this.fetch=fetch;
         }
         byte[] load() throws Exception{
-            return data!=null?data:fetch.fetch(url,16000,()->{if(incoming!=this)throw new java.util.concurrent.CancellationException("stale");});
+            return data!=null?data:fetch.fetch(url,30000,()->{if(incoming!=this)throw new java.util.concurrent.CancellationException("stale");});
         }
     }
     static volatile Incoming incoming;

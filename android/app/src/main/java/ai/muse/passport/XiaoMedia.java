@@ -33,27 +33,44 @@ final class XiaoMedia {
                 && u.password().isEmpty() && musicHost(u.host());
     }
     private static byte[] downloadMusic(String url,long millis,ReplyAudio.Check check)throws Exception {
-        long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.min(millis,18000));
-        Call call=MUSIC.newCall(new Request.Builder().url(url).build());
+        long end=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(Math.min(millis,30000));
+        // music.163.com rejects the default OkHttp User-Agent with HTTP 200 + a
+        // tiny JSON body ({"code":-460,...}) instead of redirecting to the MP3.
+        // Use an ordinary browser request with the NetEase referer; without this
+        // both the phone preview and the board speech stream report IOException.
+        Request request=new Request.Builder().url(url)
+                .header("User-Agent","Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                .header("Accept","audio/mpeg,audio/*;q=0.9,*/*;q=0.8")
+                .header("Accept-Language","zh-CN,zh;q=0.9")
+                .header("Accept-Encoding","identity")
+                .header("Referer","https://music.163.com/").build();
+        Call call=MUSIC.newCall(request);
         call.timeout().deadlineNanoTime(end);
         try(Response response=call.execute()){
             ResponseBody body=response.body();
-            if(!response.isSuccessful() || body==null || body.contentLength()>16*1024*1024)
-                throw new IOException("Music unavailable or too large");
             HttpUrl last=response.request().url();
+            if(!response.isSuccessful() || body==null)throw new ReplyAudio.Failure("音乐下载失败 HTTP "+response.code());
+            if(body.contentLength()>16*1024*1024)throw new ReplyAudio.Failure("音乐超过 16 MB");
             if(!musicHost(last.host()) || last.host().endsWith(".music.126.net") && !last.isHttps()
                     && !last.encodedPath().endsWith(".mp3"))
-                throw new IOException("Unexpected music host");
+                throw new ReplyAudio.Failure("音乐跳转到了不支持的地址");
+            MediaType type=body.contentType();
+            if(type!=null && (type.type().equals("application") || type.type().equals("text"))
+                    && !type.subtype().equals("octet-stream"))
+                throw new ReplyAudio.Failure("音乐服务没有返回音频（可能无版权或需要会员）");
             ByteArrayOutputStream bytes=new ByteArrayOutputStream();
             InputStream stream=body.byteStream();
             byte[] buf=new byte[16384];
             for(int n;(n=stream.read(buf))!=-1;){
                 check.run();
-                if(bytes.size()+n>16*1024*1024)throw new IOException("Music too large");
+                if(bytes.size()+n>16*1024*1024)throw new ReplyAudio.Failure("音乐超过 16 MB");
                 bytes.write(buf,0,n);
             }
-            if(bytes.size()<1024)throw new IOException("Music empty or unavailable");
+            if(bytes.size()<1024)throw new ReplyAudio.Failure("没有取到可播放的音乐（可能无版权或需要会员）");
             return bytes.toByteArray();
+        }catch(java.io.IOException e){
+            if(e instanceof ReplyAudio.Failure)throw e;
+            throw new ReplyAudio.Failure("音乐下载中断："+DownloadFailure.describe(e)+DownloadFailure.site("music.163.com",null));
         }
     }
 

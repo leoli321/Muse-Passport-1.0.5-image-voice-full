@@ -12,13 +12,14 @@ final class ClipFrames {
     /**
      * Live-cast clarity stops, from smooth to crisp: output width, height, JPEG
      * byte budget (one 1536-byte board read each step) and the quality ladder.
-     * The board stages at most 6144 bytes per motion frame, so level 3 stops at 6000.
+     * The board stages at most 6144 bytes per motion frame and its reply image
+     * window is 240x161, so level 3 stops at 6140 with the full 240x161 frame.
      */
     private static final int[][] LEVELS={
-        {160,106,1535, 58,44,32,22,12,5},
-        {192,128,3070, 64,50,38,26,15,7},
-        {240,152,4606, 68,54,42,30,20,10},
-        {240,152,6000, 86,72,60,48,38,28,18,10},
+        {160,106,1535, 64,52,40,28,18,10},
+        {192,128,3070, 72,60,48,36,26,16,8},
+        {240,161,4606, 78,70,62,54,46,38,30,22,14},
+        {240,161,6140, 92,84,76,68,60,52,44,36,28,20,12},
     };
     static final String[] CLARITY={"流畅","标准","清晰","超清"};
     private static final int[] LADDER={64,48,34,22,12,5};
@@ -54,6 +55,7 @@ final class ClipFrames {
     }
     private static byte[] render(Bitmap src,int width,int height,int budget,int[] ladder) {
         Bitmap output=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
+        Bitmap scaled=null;
         try {
             Canvas canvas=new Canvas(output);
             Paint brush=new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -61,8 +63,19 @@ final class ClipFrames {
             int w=Math.max(1,Math.round(src.getWidth()*scale)),h=Math.max(1,Math.round(src.getHeight()*scale));
             int x=(width-w)/2,y=(height-h)/2;
             Rect target=new Rect(x,y,x+w,y+h);
+            // Large captures are first halved with the filter enabled. Dropping
+            // 480x270 straight to 240x135 aliases text and channel logos; a
+            // two-step downscale keeps edges legible on the 240px board panel.
+            Bitmap fitted=src;
+            while(fitted.getWidth()>=width*2||fitted.getHeight()>=height*2){
+                int nw=Math.max(1,Math.round(fitted.getWidth()/2f)),nh=Math.max(1,Math.round(fitted.getHeight()/2f));
+                Bitmap half=Bitmap.createScaledBitmap(fitted,nw,nh,true);
+                if(scaled!=null)scaled.recycle();
+                scaled=half;fitted=half;
+            }
             canvas.drawColor(Color.BLACK);
-            canvas.drawBitmap(src,null,target,brush);
+            canvas.drawBitmap(fitted,null,target,brush);
+            sharpen(output,x,y,w,h);
             byte[] jpeg=compress(output,budget,ladder);
             if(jpeg!=null)return jpeg;
             // Low-pass fallback keeps the original field of view.
@@ -73,8 +86,36 @@ final class ClipFrames {
                 // A busy scene may need a second read. Never interrupt the stream for it.
                 return jpeg!=null?jpeg:compress(output,6142,LADDER);
             }finally{filtered.recycle();}
-        } finally {output.recycle();}
+        } finally {if(scaled!=null)scaled.recycle();output.recycle();}
     }
+
+    /** Mild unsharp mask (50%) inside the active picture rect; the black
+     * letterbox bars are left untouched. Makes the tiny JPEG read sharper
+     * without amplifying noise across flat areas. */
+    private static void sharpen(Bitmap bitmap,int left,int top,int w,int h){
+        if(w<3||h<3)return;
+        int[] p=new int[w*h];
+        bitmap.getPixels(p,0,w,left,top,w,h);
+        int[] q=p.clone();
+        for(int y=1;y<h-1;y++){
+            int row=y*w;
+            for(int x=1;x<w-1;x++){
+                int i=row+x;
+                int c=p[i];
+                int r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+                int nr=(p[i-1]>>16)&255,ng=(p[i-1]>>8)&255,nb=p[i-1]&255;
+                int lr=(p[i+1]>>16)&255,lg=(p[i+1]>>8)&255,lb=p[i+1]&255;
+                int ur=(p[i-w]>>16)&255,ug=(p[i-w]>>8)&255,ub=p[i-w]&255;
+                int dr=(p[i+w]>>16)&255,dg=(p[i+w]>>8)&255,db=p[i+w]&255;
+                int rr=clampByte(r+(4*r-nr-lr-ur-dr)/8);
+                int gg=clampByte(g+(4*g-ng-lg-ug-dg)/8);
+                int bb=clampByte(b+(4*b-nb-lb-ub-db)/8);
+                q[i]=0xff000000|(rr<<16)|(gg<<8)|bb;
+            }
+        }
+        bitmap.setPixels(q,0,w,left,top,w,h);
+    }
+    private static int clampByte(int v){return v<0?0:Math.min(v,255);}
 
     /** Some Android media providers hand off a descriptor that the system
      * extractor cannot reopen. Serve bounded, seekable reads in this process. */

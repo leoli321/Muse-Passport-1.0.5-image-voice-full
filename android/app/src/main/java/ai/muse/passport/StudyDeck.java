@@ -9,6 +9,24 @@ final class StudyDeck {
 数学|概率|袋中有 3 个红球和 2 个白球，不放回摸两次，两次都是红球的概率？|第一次为 3/5，第二次为 2/4，相乘得 3/10。
 数学|二次函数|y=(x−2)²−3 的顶点和最小值是什么？|顶点 (2,−3)，当 x=2 时最小值为 −3。
 数学|相似三角形|两个相似三角形对应边长之比为 2 比 3，面积比呢？|4 比 9。相似图形面积之比等于相似比的平方。
+英语|Unit7 Words|celebrate|
+英语|Unit7 Words|something|
+英语|Unit7 Words|kilo|
+英语|Unit7 Words|total|
+英语|Unit7 Words|own|
+英语|Unit7 Words|international|
+英语|Unit7 Words|national|
+英语|Unit7 Words|found|
+英语|Unit7 Words|meaningful|
+英语|Unit7 Words|celebration|
+英语|Unit7 Words|post|
+英语|Unit7 Words|contact|
+英语|Unit7 Words|village|
+英语|Unit7 Words|enjoy|
+英语|Unit7 Words|height|
+英语|Unit7 Words|later|
+英语|Unit7 Words|next time|
+英语|Unit7 Words|National Day|
 英语|日常问路|Could you tell me how to get to the library?|请问去图书馆怎么走？how to 后面接动词原形。跟读时把 how to get to 连起来。
 英语|现在完成时|I have lived here for three years.|我在这里住了三年了。for 后接一段时间，since 后接起点。
 英语|条件状语从句|If it rains tomorrow, we will stay at home.|如果明天下雨，我们就待在家里。将来的真实条件用一般现在时表示。
@@ -52,7 +70,7 @@ final class StudyDeck {
     static List<String[]> cards(int index){
         ArrayList<String[]> rows=new ArrayList<>();
         for(String line:DATA.split("\n")){
-            String[] item=line.split("\\|");
+            String[] item=line.split("\\|",-1);
             if(item[0].equals(SUBJECTS[index]))rows.add(item);
         }
         return rows;
@@ -65,7 +83,7 @@ final class StudyDeck {
         int at=Math.floorMod(prefs.getInt("voice_seq",0),all.size());
         String[] row=all.get(at);
         prefs.edit().putInt("voice_seq",(at+1)%all.size()).apply();
-        String text="study:"+row[0]+" · "+row[2]+"\n"+row[3];
+        String text="study:"+row[0]+" · "+row[2]+(row[3]==null||row[3].isEmpty()?"":"\n"+row[3]);
         return text.length()<=600?text:null;
     }
 }
