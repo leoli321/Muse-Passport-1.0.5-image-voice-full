@@ -2,7 +2,7 @@ package ai.muse.passport;
 
 import java.util.Locale;
 
-/** Curated public CCTV / satellite / cartoon channels, verified 2026-12-30. */
+/** Curated public CCTV / satellite / cartoon channels, verified 2026-12-30; Phoenix 中文台/资讯台 re-sourced and verified 2027-01-01. */
 final class TvLive {
     static final int CCTV = 0, SATELLITE = 1, WORLD = 2;
     static final String[] NAMES = {
@@ -59,10 +59,11 @@ final class TvLive {
         "兵团卫视",
         "延边卫视",
         "金鹰卡通",
-        "凤凰卫视香港台",
+        "凤凰卫视中文台",
         "新加坡 CNA 新闻",
         "CNA 纪录频道",
         "NHK WORLD-JAPAN",
+        "凤凰卫视资讯台",
     };
     /** Primary URL first, then public fallbacks. */
     static final String[][] URLS = {
@@ -119,10 +120,11 @@ final class TvLive {
         {"http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_BINGTUAN/G_BINGTUAN.m3u8"},
         {"https://srs.iyb983.cn/video/CYS/index.m3u8"},
         {"http://124.228.160.201:9901/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
-        {"https://epg.pw/stream/5f16dc7fc8aaaed3205516c63e4a8c24bca9dbba1181684244729cf574505b0e.m3u8","https://epg.pw/stream/8770e89223a086eb1b8a0c931e42296d772a8069ad3eb72540e0c434e7cb3e93.m3u8"},
+        {"https://cdn6.cc.cd/163189/fhzw","http://php.jdshipin.com:8880/TVOD/iptv.php?id=fhzw"},
         {"https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8", "https://mumt05.tangotv.in/87NeALx2CNA/index.m3u8"},
         {"https://amg01082-cna-amg01082c1-rlaxx-us-11304.playouts.now.amagi.tv/playlist.m3u8", "https://amg01082-cna-amg01082c1-vidaa-gb-7580.playouts.now.amagi.tv/playlist.m3u8"},
         {"https://masterpl.hls.nhkworld.jp/hls/w/live/smarttv.m3u8", "https://media-osa.hls.nhkworld.jp/hls/w/live/master.m3u8", "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"},
+        {"https://cdn6.cc.cd/163189/fhzx","http://php.jdshipin.com:8880/TVOD/iptv.php?id=fhzx"},
     };
     /** Channels whose CDN requires the AptvPlayer UA. */
     static final boolean[] NEEDS_UA = {
@@ -131,9 +133,11 @@ final class TvLive {
         false,
         false,
         false,
+        false,
     };
     static final int[] GROUP = {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        2,
         2,
         2,
         2,
@@ -178,7 +182,7 @@ final class TvLive {
     static int match(String text) {
         if (text == null) return -1;
         String t = text.toUpperCase(Locale.ROOT).replace(" ", "").replace("　", "");
-        if(t.contains("凤凰")||t.contains("鳳凰"))return find("凤凰卫视香港台");
+        if(t.contains("凤凰")||t.contains("鳳凰"))return (t.contains("资讯")||t.contains("資訊"))?find("凤凰卫视资讯台"):find("凤凰卫视中文台");
         if(t.contains("NHK"))return find("NHK WORLD-JAPAN");
         if(t.contains("CNA"))return find(t.contains("纪录")?"CNA 纪录频道":"新加坡 CNA 新闻");
         if (t.contains("5+") || t.contains("五加") || t.contains("体育赛事")) {
