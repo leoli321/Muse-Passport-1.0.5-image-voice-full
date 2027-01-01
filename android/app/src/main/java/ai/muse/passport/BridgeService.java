@@ -238,8 +238,8 @@ public final class BridgeService extends Service {
                 passportLinked=true;
                 sdkTokenConfigured=info.optBoolean("sdk_token_configured",false);
                 sdkSettingsSupported=info.optBoolean("sdk_settings",false);
-                speechSupported="opus-16000-60-v1".equals(info.optString("reply_speech")) && mtu>=140;
-                speechFollowSupported=speechSupported && "source-v1".equals(info.optString("speech_follow")) && mtu>=144;
+                speechSupported="ima-adpcm-8000-50-v1".equals(info.optString("reply_speech")) && mtu>=220;
+                speechFollowSupported=speechSupported && "source-v1".equals(info.optString("speech_follow")) && mtu>=224;
                 castAudioSupported=speechSupported && mtu>=212 && "ima-adpcm-8000-50-v1".equals(info.optString("cast_audio"));
                 if (!sdkSettingsPending) sdkSettingsStatus=sdkSettingsSupported
                         ? (sdkTokenConfigured?"SDK token 已设置":"尚未设置 SDK token")
@@ -392,8 +392,8 @@ public final class BridgeService extends Service {
     }
     public byte[] speechReady() {
         String caps=speechSupported?(speechFollowSupported
-                ?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"ima-adpcm-8000-50-v1\"}"
-                :"{\"reply_speech\":\"opus-16000-60-v1\",\"cast_audio\":\"ima-adpcm-8000-50-v1\"}"):"";
+                ?"{\"reply_speech\":\"ima-adpcm-8000-50-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"ima-adpcm-8000-50-v1\"}"
+                :"{\"reply_speech\":\"ima-adpcm-8000-50-v1\",\"cast_audio\":\"ima-adpcm-8000-50-v1\"}"):"";
         return caps.getBytes(StandardCharsets.UTF_8);
     }
     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}

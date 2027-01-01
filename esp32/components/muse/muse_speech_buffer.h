@@ -3,10 +3,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #define MUSE_SPEECH_WINDOW 8
-#define MUSE_SPEECH_PACKET 120
-/* Caller serializes access. Wire: session u32, frame u32, kind u8, raw Opus.
+#define MUSE_SPEECH_PACKET 200
+/* Caller serializes access. Wire: session u32, frame u32, kind u8, raw IMA ADPCM
+ * (8 kHz mono, 50 ms = 400 samples = 200 bytes).
  * kind: 0 frame, 1 end, 2 probe abort, 3 restart, 4 terminal error,
- * 5 frame with original-text scalar offset u32 before raw Opus. */
+ * 5 frame with original-text scalar offset u32 before raw ADPCM. */
 typedef struct {
     uint32_t session, received, consumed;
     unsigned count, head;

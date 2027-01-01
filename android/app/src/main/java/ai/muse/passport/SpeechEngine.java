@@ -10,7 +10,7 @@ import java.util.concurrent.*;
 import okhttp3.*;
 import org.json.JSONObject;
 
-/** Synthesis and bounded, device-credit-driven raw Opus delivery. */
+/** Synthesis and bounded, device-credit-driven IMA ADPCM delivery. */
 final class SpeechEngine {
     static volatile String status="";
     enum SystemVoice { CHECKING, READY, MISSING, UNAVAILABLE }
@@ -139,13 +139,29 @@ final class SpeechEngine {
         run.frame++;
     }
     private final class Encoder implements AutoCloseable {
-        final OpusEncoder opus=new OpusEncoder();final Run run;final short[] pending=new short[960];int count;long pendingOrigin;
+        final AdpcmEncoder adpcm=new AdpcmEncoder();final Run run;final short[] pending=new short[AdpcmEncoder.SAMPLES];
+        int count;long pendingOrigin;boolean hasPrev16;int prev16;
         Encoder(Run run){this.run=run;}
-        void feed(short[] samples) throws Exception {for(short s:samples){if(count==0)pendingOrigin=run.origin;pending[count++]=s;if(count==960){packet(run,opus.packet(pending),pendingOrigin);count=0;}}}
-        void finish() throws Exception {if(count>0){Arrays.fill(pending,count,960,(short)0);packet(run,opus.packet(pending),pendingOrigin);count=0;}Arrays.fill(pending,(short)0);packet(run,opus.packet(pending),run.origin);}
-        public void close(){opus.close();}
+        /** All speech/audio sources are 16 kHz mono; average pairs to 8 kHz. */
+        void feed(short[] samples) throws Exception {
+            for(short s:samples){
+                if(!hasPrev16){prev16=s;hasPrev16=true;continue;}
+                accept((short)((prev16+(int)s)/2));prev16=0;hasPrev16=false;
+            }
+        }
+        private void accept(short sample) throws Exception {
+            if(count==0)pendingOrigin=run.origin;
+            pending[count++]=sample;
+            if(count==AdpcmEncoder.SAMPLES){packet(run,adpcm.packet(pending),pendingOrigin);count=0;}
+        }
+        void finish() throws Exception {
+            if(hasPrev16){accept((short)prev16);prev16=0;hasPrev16=false;}
+            if(count>0){Arrays.fill(pending,count,AdpcmEncoder.SAMPLES,(short)0);packet(run,adpcm.packet(pending),pendingOrigin);count=0;}
+            Arrays.fill(pending,(short)0);
+        }
+        public void close(){}
     }
-    private static String sent(Run run){return "（已发送约 "+run.frame*60/1000+" 秒）";}
+    private static String sent(Run run){return "（已发送约 "+run.frame*50/1000+" 秒）";}
     private static String stopped(Run run) {
         return (run.state==5?"播放失败：Passport 报告播放出错":run.state==3?"播放已停止：Passport 上按键、关闭扬声器或 Muse 连接中断"
                 :"播放已停止：手机收到新的朗读请求或蓝牙断开")+sent(run);

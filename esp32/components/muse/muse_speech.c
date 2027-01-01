@@ -3,9 +3,9 @@
 #include "muse_passport_reader.h"
 #include "muse_link.h"
 #include "muse_audio.h"
+#include "muse_adpcm.h"
 #include "muse_settings.h"
 #include "muse_state.h"
-#include "passport_opus.h"
 #include "cJSON.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -17,14 +17,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SPEECH_STACK 12288
+/* 50 ms of 8 kHz mono IMA ADPCM is 400 samples / 200 bytes, matching the
+ * voice cast path. Unlike the 18 KB Opus decoder + 12 KB task stack, the ADPCM
+ * state is ~4 bytes and the play stack is 5 KB, so reply speech fits the
+ * fragmented internal heap even while BLE and the UI are alive. */
+#define SPEECH_STACK 5120
+#define SPEECH_SAMPLES 400
 
 static SemaphoreHandle_t lock;
 static muse_speech_buffer_t buffer;
 static atomic_bool busy, stopped, started;
 static uint32_t next_session;
 static uint32_t reader_generation;
-static void *s_decoder;  /* allocated before the play task exists; play() owns it */
 static void put32(uint8_t *p, uint32_t n) { for (int i=0;i<4;i++) p[i]=n>>(8*i); }
 /* state: 0 ready, 1 playing, 2 drained, 3 cancelled, 4 failed before
  * playback (may restart), 5 failed after playback (must not switch voice). */
@@ -34,12 +38,13 @@ static bool feedback(uint32_t id, uint32_t limit, unsigned state) {
 }
 static void play(void *arg) {
     uint32_t id=(uint32_t)(uintptr_t)arg;
-    void *decoder=s_decoder;
-    s_decoder=NULL;
-    int16_t pcm[960];
-    uint8_t packet[120];
+    int16_t pcm[SPEECH_SAMPLES];
+    int16_t up[SPEECH_SAMPLES * 2];
+    uint8_t packet[MUSE_SPEECH_PACKET];
+    muse_adpcm_t decoder={0};
+    int16_t prev=0;
     int64_t progress=esp_timer_get_time();
-    bool failed=!decoder, ready=false, rejected=false;
+    bool failed=false, ready=false, rejected=false;
     int64_t decode_peak=0;
     unsigned played_frames=0;
     while (!stopped && !failed && muse_link_req_ready() && muse_settings_speaker_on()) {
@@ -60,8 +65,8 @@ static void play(void *arg) {
         bool restart=rejected && !buffer.rejected;
         xSemaphoreGive(lock);
         if (restart) {
-            passport_opus_decoder_destroy(decoder); decoder=passport_opus_decoder_create();
-            failed=!decoder; rejected=false; progress=esp_timer_get_time();
+            memset(&decoder,0,sizeof(decoder)); prev=0;
+            rejected=false; progress=esp_timer_get_time();
             if (!feedback(id,MUSE_SPEECH_WINDOW,0)) failed=true;
             continue;
         }
@@ -80,13 +85,24 @@ static void play(void *arg) {
             xSemaphoreGive(lock);
         }
         if (len) {
+            if (len>MUSE_SPEECH_PACKET) { failed=true; break; }
             int64_t decode_at=esp_timer_get_time();
-            int decoded=passport_opus_decode(decoder,packet,len,pcm);
+            unsigned samples=(unsigned)len*2;
+            if (samples>SPEECH_SAMPLES) samples=SPEECH_SAMPLES;
+            muse_adpcm_decode_block(&decoder,packet,samples,pcm);
+            /* 8 kHz -> 16 kHz with one interpolated sample between originals. */
+            for (unsigned i=0;i<samples;i++) {
+                int16_t cur=pcm[i];
+                up[2*i]=(int16_t)(((int)prev+(int)cur)/2);
+                up[2*i+1]=cur;
+                prev=cur;
+            }
             int64_t decode_us=esp_timer_get_time()-decode_at;
             if (decode_us>decode_peak) decode_peak=decode_us;
-            if (decoded!=960) { failed=true; break; }
-            for (unsigned off=0;off<960 && !stopped;off+=MUSE_AUDIO_CHUNK) {
-                if (muse_audio_write(pcm+off,MUSE_AUDIO_CHUNK)!=ESP_OK) { failed=true; break; }
+            for (unsigned off=0;off<samples*2 && !stopped;off+=MUSE_AUDIO_CHUNK) {
+                size_t chunk=samples*2-off;
+                if (chunk>MUSE_AUDIO_CHUNK) chunk=MUSE_AUDIO_CHUNK;
+                if (muse_audio_write(up+off,chunk)!=ESP_OK) { failed=true; break; }
             }
             if (failed || stopped) break;
             /* Three writes exceed the 40 ms DMA capacity: samples have reached
@@ -95,7 +111,7 @@ static void play(void *arg) {
             played_frames++;
             if (origin!=UINT32_MAX) muse_passport_reader_speech_position(reader_generation,origin);
             xSemaphoreTake(lock,portMAX_DELAY); buffer.started=true; xSemaphoreGive(lock);
-            muse_state_set_level(muse_audio_level(pcm,960));
+            muse_state_set_level(muse_audio_level(up,samples*2));
             if (first || consumed%4==0) {
                 if (!feedback(id,consumed+MUSE_SPEECH_WINDOW,1)) { failed=true; break; }
             }
@@ -114,7 +130,6 @@ static void play(void *arg) {
     if (started) for (int i=0;i<3;i++) muse_audio_write(silence,MUSE_AUDIO_CHUNK);
     unsigned state=stopped || !muse_link_req_ready() || !muse_settings_speaker_on()?3:failed?5:2;
     feedback(id,0,state);
-    passport_opus_decoder_destroy(decoder);
     ESP_LOGI("reply_speech","frames=%u decode_peak_us=%lld stack_free=%u heap_free=%u heap_largest=%u state=%u",
         played_frames,(long long)decode_peak,(unsigned)uxTaskGetStackHighWaterMark(NULL),
         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
@@ -139,12 +154,15 @@ void muse_speech_receive(const uint8_t *data,size_t len) {
 }
 bool muse_speech_request(const char *note,const char *message) {
     if (busy) return false;
-    if (stopped || !muse_settings_speaker_on() || !muse_link_speech_ready()) {
+    /* A new reply may read even if an earlier one was stopped or could not
+     * start; only an active playback blocks a new request. */
+    if (stopped) atomic_store(&stopped,false);
+    if (!muse_settings_speaker_on() || !muse_link_speech_ready()) {
         ESP_LOGI("reply_speech", "not requested: stopped=%d speaker_on=%d link_ready=%d",
                  (int)stopped, (int)muse_settings_speaker_on(), (int)muse_link_speech_ready());
         return true;
     }
-    if (!lock || next_session==UINT32_MAX || s_decoder) return true;
+    if (!lock || next_session==UINT32_MAX) return true;
     uint32_t id=++next_session;
     cJSON *request=cJSON_CreateObject();
     if (!request) return true;
@@ -154,28 +172,11 @@ bool muse_speech_request(const char *note,const char *message) {
     if (muse_link_speech_follow_ready()) cJSON_AddStringToObject(request,"speech_follow","source-v1");
     char *body=cJSON_PrintUnformatted(request); cJSON_Delete(request);
     if (!body) return true;
-    /* The Opus decoder is 18,340 bytes.  It used to be created inside the play
-     * task after a 24 KB task stack had taken the largest free block, so the
-     * allocation failed and every reply ended as frames=0 state=5 in ~2 ms.
-     * Allocate it first, then the smaller task stack. */
-    void *decoder=passport_opus_decoder_create();
-    if (!decoder) {
-        ESP_LOGW("reply_speech","decoder alloc failed: free=%u largest=%u",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-        free(body);
-        muse_state_set_caption("朗读失败，请阅读文字");
-        return true;
-    }
-    s_decoder=decoder;
     xSemaphoreTake(lock,portMAX_DELAY); muse_speech_buffer_begin(&buffer,id); xSemaphoreGive(lock);
     reader_generation=muse_passport_reader_speech_begin(note,message);
     atomic_store(&started,false); atomic_store(&busy,true);
-    /* Decoding 60 ms frames peaks at 9.1 KB of stack (measured on a C3 build). */
     bool task_created=xTaskCreate(play,"reply_speech",SPEECH_STACK,(void *)(uintptr_t)id,5,NULL)==pdPASS;
     if (!task_created) {
-        s_decoder=NULL;
-        passport_opus_decoder_destroy(decoder);
         atomic_store(&stopped,true);
         atomic_store(&busy,false);
         ESP_LOGW("reply_speech","task alloc failed: free=%u largest=%u",

@@ -135,7 +135,7 @@ static void credentials(void) {
     cJSON_AddStringToObject(root,"version",esp_app_get_description()->version);
     cJSON_AddStringToObject(root,"sdk_token",identity_sdk_token()?identity_sdk_token():"");
     cJSON_AddBoolToObject(root,"sdk_settings",true);
-    cJSON_AddStringToObject(root,"reply_speech","opus-16000-60-v1");
+    cJSON_AddStringToObject(root,"reply_speech","ima-adpcm-8000-50-v1");
     cJSON_AddStringToObject(root,"speech_follow","source-v1");
     cJSON_AddStringToObject(root,"cast_audio","ima-adpcm-8000-50-v1");
     cJSON_AddBoolToObject(root,"sdk_token_configured",identity_sdk_token()!=NULL);
@@ -210,11 +210,11 @@ static void worker(void *arg) {
                         {
                             cJSON *r=cJSON_ParseWithLength((const char *)m.data,m.len);
                             const char *s=cJSON_GetStringValue(cJSON_GetObjectItem(r,"reply_speech"));
-                            atomic_store(&speech_capable,s && !strcmp(s,"opus-16000-60-v1")
-                                && ble_att_mtu(atomic_load(&conn))>=140);
+                            atomic_store(&speech_capable,s && !strcmp(s,"ima-adpcm-8000-50-v1")
+                                && ble_att_mtu(atomic_load(&conn))>=220);
                             const char *follow=cJSON_GetStringValue(cJSON_GetObjectItem(r,"speech_follow"));
                             atomic_store(&speech_follow_capable,atomic_load(&speech_capable)
-                                && follow && !strcmp(follow,"source-v1") && ble_att_mtu(atomic_load(&conn))>=144);
+                                && follow && !strcmp(follow,"source-v1") && ble_att_mtu(atomic_load(&conn))>=224);
                             const char *cast=cJSON_GetStringValue(cJSON_GetObjectItem(r,"cast_audio"));
                             atomic_store(&cast_audio_capable,cast && !strcmp(cast,"ima-adpcm-8000-50-v1")
                                 && ble_att_mtu(atomic_load(&conn))>=212);
@@ -254,7 +254,7 @@ static int access(uint16_t handle,uint16_t attr,struct ble_gatt_access_ctxt *ctx
         return 0;
     }
     if (type==SPEECH_DATA) {
-        if (!speech_capable || flags!=3 || off || n<HEADER+9 || n>HEADER+(speech_follow_capable?133:129))
+        if (!speech_capable || flags!=3 || off || n<HEADER+9 || n>HEADER+(speech_follow_capable?213:209))
             return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
         if (b[HEADER+8]==5 && !speech_follow_capable) return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
         muse_speech_receive(b+HEADER,n-HEADER);
