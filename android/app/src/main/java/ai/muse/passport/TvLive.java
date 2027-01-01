@@ -64,6 +64,7 @@ final class TvLive {
         "CNA 纪录频道",
         "NHK WORLD-JAPAN",
         "凤凰卫视资讯台",
+        "凤凰卫视香港台",
     };
     /** Primary URL first, then public fallbacks. */
     static final String[][] URLS = {
@@ -120,11 +121,12 @@ final class TvLive {
         {"http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_BINGTUAN/G_BINGTUAN.m3u8"},
         {"https://srs.iyb983.cn/video/CYS/index.m3u8"},
         {"http://124.228.160.201:9901/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
-        {"https://cdn5.163189.xyz/163189/fhzw?ext=.m3u8","https://cdn.qd.je/163189/fhzw?ext=.m3u8"},
+        {"https://cdn5.163189.xyz/163189/fhzw?ext=.m3u8","https://cdn.qd.je/163189/fhzw?ext=.m3u8","http://218.104.239.114:9901/tsfile/live/1013_1.m3u8","http://120.238.84.45:9901/tsfile/live/1007_1.m3u8?key=txiptv&playlive=1&authid=0"},
         {"https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8", "https://mumt05.tangotv.in/87NeALx2CNA/index.m3u8"},
         {"https://amg01082-cna-amg01082c1-rlaxx-us-11304.playouts.now.amagi.tv/playlist.m3u8", "https://amg01082-cna-amg01082c1-vidaa-gb-7580.playouts.now.amagi.tv/playlist.m3u8"},
         {"https://masterpl.hls.nhkworld.jp/hls/w/live/smarttv.m3u8", "https://media-osa.hls.nhkworld.jp/hls/w/live/master.m3u8", "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"},
-        {"https://cdn5.163189.xyz/163189/fhzx?ext=.m3u8","https://cdn.qd.je/163189/fhzx?ext=.m3u8"},
+        {"https://cdn5.163189.xyz/163189/fhzx?ext=.m3u8","https://cdn.qd.je/163189/fhzx?ext=.m3u8","http://120.237.39.10:9901/tsfile/live/1036_1.m3u8?key=txiptv&playlive=1&authid=0"},
+        {"http://43.152.224.209/qctv.fengshows.cn/live/0701phk72.flv","http://103.38.82.178:5006/fengshows-hongkong.flv?live=1"},
     };
     /** Channels whose CDN requires the AptvPlayer UA. */
     static final boolean[] NEEDS_UA = {
@@ -134,9 +136,11 @@ final class TvLive {
         false,
         false,
         false,
+        false,
     };
     static final int[] GROUP = {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        2,
         2,
         2,
         2,
@@ -182,7 +186,10 @@ final class TvLive {
     static int match(String text) {
         if (text == null) return -1;
         String t = text.toUpperCase(Locale.ROOT).replace(" ", "").replace("　", "");
-        if(t.contains("凤凰")||t.contains("鳳凰"))return (t.contains("资讯")||t.contains("資訊"))?find("凤凰卫视资讯台"):find("凤凰卫视中文台");
+        if(t.contains("凤凰")||t.contains("鳳凰")){
+            if(t.contains("香港"))return find("凤凰卫视香港台");
+            return (t.contains("资讯")||t.contains("資訊"))?find("凤凰卫视资讯台"):find("凤凰卫视中文台");
+        }
         if(t.contains("NHK"))return find("NHK WORLD-JAPAN");
         if(t.contains("CNA"))return find(t.contains("纪录")?"CNA 纪录频道":"新加坡 CNA 新闻");
         if (t.contains("5+") || t.contains("五加") || t.contains("体育赛事")) {
