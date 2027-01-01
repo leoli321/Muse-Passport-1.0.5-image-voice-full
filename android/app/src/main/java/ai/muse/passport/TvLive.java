@@ -67,6 +67,7 @@ final class TvLive {
         "凤凰卫视香港台",
         "HBO",
         "HBO 2",
+        "卫视中文台",
     };
     /** Primary URL first, then public fallbacks. */
     static final String[][] URLS = {
@@ -131,10 +132,12 @@ final class TvLive {
         {"http://43.152.224.209/qctv.fengshows.cn/live/0701phk72.flv","http://103.38.82.178:5006/fengshows-hongkong.flv?live=1"},
         {"http://tvsen7.aynascope.net/hbo/index.m3u8", "http://15.204.246.24:8080/HBOHD/index.m3u8"},
         {"http://tvsen7.aynascope.net/hbo2/index.m3u8", "http://15.204.246.24:8080/HBO2HD/index.m3u8"},
+        {"https://cdn5.163189.xyz/163189/fhzw?ext=.m3u8","https://cdn.qd.je/163189/fhzw?ext=.m3u8","http://218.104.239.114:9901/tsfile/live/1013_1.m3u8","http://120.238.84.45:9901/tsfile/live/1007_1.m3u8?key=txiptv&playlive=1&authid=0"},
     };
     /** Channels whose CDN requires the AptvPlayer UA. */
     static final boolean[] NEEDS_UA = {
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false,
         false,
         false,
         false,
@@ -154,6 +157,7 @@ final class TvLive {
         2,
         3,
         3,
+        1,
     };
     static final int COUNT = NAMES.length;
     static final String UA = "AptvPlayer-UA";
@@ -198,11 +202,11 @@ final class TvLive {
             if(t.contains("2")||t.contains("二"))return find("HBO 2");
             return find("HBO");
         }
-        if(t.contains("卫视中文台")||t.contains("衛視中文台")||t.contains("卫视中文")||t.contains("衛視中文"))return find("凤凰卫视中文台");
         if(t.contains("凤凰")||t.contains("鳳凰")){
             if(t.contains("香港"))return find("凤凰卫视香港台");
             return (t.contains("资讯")||t.contains("資訊"))?find("凤凰卫视资讯台"):find("凤凰卫视中文台");
         }
+        if(t.contains("卫视中文")||t.contains("衛視中文"))return find("卫视中文台");
         if(t.contains("NHK"))return find("NHK WORLD-JAPAN");
         if(t.contains("CNA"))return find(t.contains("纪录")?"CNA 纪录频道":"新加坡 CNA 新闻");
         if (t.contains("5+") || t.contains("五加") || t.contains("体育赛事")) {

@@ -52,12 +52,13 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
     def test_direct_international_channels(self):
         from xz_companion import _tv_request, TV_NAMES
         self.assertEqual((len(TV_NAMES), TV_NAMES[53], TV_NAMES[57], TV_NAMES[58]),
-                         (61, "凤凰卫视中文台", "凤凰卫视资讯台", "凤凰卫视香港台"))
-        self.assertEqual(TV_NAMES[59:], ("HBO", "HBO 2"))
+                         (62, "凤凰卫视中文台", "凤凰卫视资讯台", "凤凰卫视香港台"))
+        self.assertEqual(TV_NAMES[59:], ("HBO", "HBO 2", "卫视中文台"))
         for command, label in (("打开凤凰香港台","凤凰卫视香港台"),("看CNA新闻","新加坡 CNA 新闻"),
                                ("播放CNA纪录","CNA 纪录频道"),("打开NHK","NHK WORLD-JAPAN"),
                                ("播放HBO","HBO"),("看HBO 2","HBO 2"),
-                               ("打开卫视中文台","凤凰卫视中文台")):
+                               ("打开卫视中文台","卫视中文台"),
+                               ("播放凤凰卫视中文台","凤凰卫视中文台")):
             channel = _tv_request(command)
             self.assertGreaterEqual(channel, 0)
             self.assertEqual(TV_NAMES[channel], label)
