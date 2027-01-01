@@ -94,7 +94,7 @@ public final class CastAudio implements AutoCloseable {
         CastAudioService.setPlaying(session, playing);
     }
 
-    /** Newly encoded Opus packets (16 kHz mono, 60 ms each) since the last call. */
+    /** Newly encoded IMA ADPCM frames (8 kHz mono, 50 ms, 200 bytes each) since the last call. */
     public java.util.List<byte[]> drain() {
         return closed ? java.util.Collections.emptyList() : CastAudioService.drain(session);
     }

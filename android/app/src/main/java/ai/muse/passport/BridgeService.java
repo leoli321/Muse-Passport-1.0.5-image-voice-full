@@ -41,7 +41,7 @@ public final class BridgeService extends Service {
     private Network network;
     private SpeechEngine speech;
     private volatile boolean speechSupported, speechFollowSupported;
-    /** Board firmware advertises "cast_audio":"opus-16000-60-v1" in its credentials. */
+    /** Board firmware advertises "cast_audio":"ima-adpcm-8000-50-v1" in its credentials. */
     static volatile boolean castAudioSupported;
     private final BridgeProtocol protocol=new BridgeProtocol();
     private final ArrayDeque<Write> writes=new ArrayDeque<>();
@@ -58,7 +58,7 @@ public final class BridgeService extends Service {
         BridgeService service=instance;
         return service!=null && service.xiaoVolume(value);
     }
-    /** Media audio captured on the phone: one u-law batch (or the stop marker) per call. */
+    /** Media audio captured on the phone: one IMA ADPCM frame (or the stop marker) per call. */
     static boolean sendCastAudio(byte[] body){
         BridgeService service=instance;
         return service!=null && service.castAudio(body);
@@ -240,7 +240,7 @@ public final class BridgeService extends Service {
                 sdkSettingsSupported=info.optBoolean("sdk_settings",false);
                 speechSupported="opus-16000-60-v1".equals(info.optString("reply_speech")) && mtu>=140;
                 speechFollowSupported=speechSupported && "source-v1".equals(info.optString("speech_follow")) && mtu>=144;
-                castAudioSupported=speechSupported && "opus-16000-60-v1".equals(info.optString("cast_audio"));
+                castAudioSupported=speechSupported && mtu>=212 && "ima-adpcm-8000-50-v1".equals(info.optString("cast_audio"));
                 if (!sdkSettingsPending) sdkSettingsStatus=sdkSettingsSupported
                         ? (sdkTokenConfigured?"SDK token 已设置":"尚未设置 SDK token")
                         : "请升级 Passport 固件以设置 SDK token";
@@ -392,8 +392,8 @@ public final class BridgeService extends Service {
     }
     public byte[] speechReady() {
         String caps=speechSupported?(speechFollowSupported
-                ?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"opus-16000-60-v1\"}"
-                :"{\"reply_speech\":\"opus-16000-60-v1\",\"cast_audio\":\"opus-16000-60-v1\"}"):"";
+                ?"{\"reply_speech\":\"opus-16000-60-v1\",\"speech_follow\":\"source-v1\",\"cast_audio\":\"ima-adpcm-8000-50-v1\"}"
+                :"{\"reply_speech\":\"opus-16000-60-v1\",\"cast_audio\":\"ima-adpcm-8000-50-v1\"}"):"";
         return caps.getBytes(StandardCharsets.UTF_8);
     }
     public void replySpeech(long session,String text,long limit,long connection) {replySpeech(session,text,limit,connection,false);}

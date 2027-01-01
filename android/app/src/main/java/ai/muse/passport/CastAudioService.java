@@ -24,10 +24,10 @@ import java.util.function.Consumer;
 
 /**
  * Foreground recorder for app-only playback capture; it never uses the
- * microphone source. Captured PCM is resampled to 16 kHz mono and encoded as
- * the same raw Opus packets the radio and reply speech use (960 samples =
- * 60 ms, at most 120 bytes), so the Passport decodes and plays them through
- * the speech path it already runs for radio.
+ * microphone source. Captured PCM is resampled to 8 kHz mono, encoded as
+ * 50 ms (400-sample) IMA ADPCM frames (200 bytes each) and sent as one raw
+ * BLE write per frame. The tiny codec state keeps the board heap free for
+ * live video JPEG frames, unlike the 18 KB Opus decoder.
  */
 public final class CastAudioService extends Service {
     static final String ACTION_STOP = "ai.muse.passport.CAST_AUDIO_STOP";
@@ -37,8 +37,8 @@ public final class CastAudioService extends Service {
     static final String EXTRA_DATA = "cast_audio_data";
     private static final String TAG = "CastAudio";
     private static final int NOTIFICATION_ID = 7;
-    private static final int FRAME_SAMPLES = 960;      // 60 ms at 16 kHz, one Opus packet
-    private static final int MAX_PACKETS = 24;         // 1.44 s of audio
+    private static final int FRAME_SAMPLES = 400;      // 50 ms at 8 kHz, one 200-byte ADPCM frame
+    private static final int MAX_PACKETS = 24;         // 1.2 s of audio
     private static final int[] RATES = {16000, 48000, 44100};
     private static final Object LOCK = new Object();
     private static final ArrayDeque<byte[]> PACKETS = new ArrayDeque<>();
@@ -71,7 +71,7 @@ public final class CastAudioService extends Service {
         log("close session=" + token);
     }
 
-    /** Newly encoded Opus packets for this session, oldest first; empties the queue. */
+    /** Newly encoded IMA ADPCM frames for this session, oldest first; empties the queue. */
     static List<byte[]> drain(long token) {
         synchronized (LOCK) {
             if (token != activeSession || PACKETS.isEmpty()) return Collections.emptyList();
@@ -202,24 +202,16 @@ public final class CastAudioService extends Service {
         reader.start();
     }
 
-    /** Feeds captured PCM into 960-sample frames and queues one Opus packet per frame. */
+    /** Feeds captured PCM into 400-sample frames and queues one ADPCM packet per frame. */
     private void readLoop(long generation, AudioRecord rec, int rate) {
-        final OpusEncoder encoder;
-        try {
-            encoder = new OpusEncoder();
-        } catch (RuntimeException | Error e) {
-            Log.e(TAG, "opus encoder unavailable", e);
-            fail("音频编码不可用，继续手机播放");
-            return;
-        }
+        final AdpcmEncoder encoder = new AdpcmEncoder();
         final short[] in = new short[960];
         final short[] frame = new short[FRAME_SAMPLES];
-        final double step = rate / 16000.0;
+        final double step = rate / 8000.0;
         int fill = 0;
         double pos = 0;
         double prev = 0;
         boolean first = true;
-        boolean encodeFailed = false;
         long reads = 0, frames = 0, bytes = 0, dropped = 0, peak = 0, lastLog = System.currentTimeMillis();
         try {
             while (running && generation == session) {
@@ -243,14 +235,7 @@ public final class CastAudioService extends Service {
                     frame[fill++] = (short) Math.round(a + (b - a) * f);
                     if (fill == FRAME_SAMPLES) {
                         fill = 0;
-                        byte[] packet;
-                        try {
-                            packet = encoder.packet(frame);
-                        } catch (RuntimeException e) {
-                            encodeFailed = true;
-                            Log.e(TAG, "opus encode failed", e);
-                            break;
-                        }
+                        byte[] packet = encoder.packet(frame);
                         frames++;
                         bytes += packet.length;
                         if (playing && generation == activeSession) offer(generation, packet);
@@ -258,7 +243,6 @@ public final class CastAudioService extends Service {
                     }
                     pos += step;
                 }
-                if (encodeFailed) break;
                 prev = in[count - 1];
                 pos -= count;
                 long now = System.currentTimeMillis();
@@ -270,10 +254,51 @@ public final class CastAudioService extends Service {
             }
         } catch (RuntimeException e) {
             Log.w(TAG, "capture read failed", e);
-        } finally {
-            try { encoder.close(); } catch (RuntimeException ignored) { }
         }
         log("read loop ended session=" + generation + " frames=" + frames + " bytes=" + bytes + " peak=" + peak);
+    }
+
+    /** IMA ADPCM, 4 bits per sample, matching esp32/components/muse/muse_adpcm.c. */
+    private static final class AdpcmEncoder {
+        private static final int[] STEPS = {
+                7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+                73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+                449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+                2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+                9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+                32767
+        };
+        private static final int[] INDEX_STEP = { -1, -1, -1, -1, 2, 4, 6, 8 };
+        private int pred, index;
+
+        byte[] packet(short[] pcm) {
+            byte[] out = new byte[pcm.length / 2];
+            for (int i = 0; i < pcm.length; i += 2) {
+                int lo = encode(pcm[i]);
+                int hi = encode(pcm[i + 1]);
+                out[i / 2] = (byte) (lo | (hi << 4));
+            }
+            return out;
+        }
+
+        private int encode(short sample) {
+            int diff = (int) sample - pred;
+            int code = 0;
+            if (diff < 0) { code = 8; diff = -diff; }
+            int st = STEPS[index];
+            if (diff >= st) { code |= 4; diff -= st; }
+            if (diff >= (st >> 1)) { code |= 2; diff -= st >> 1; }
+            if (diff >= (st >> 2)) code |= 1;
+            int d = st >> 3;
+            if ((code & 4) != 0) d += st;
+            if ((code & 2) != 0) d += st >> 1;
+            if ((code & 1) != 0) d += st >> 2;
+            int next = pred + (((code & 8) != 0) ? -d : d);
+            pred = Math.max(-32768, Math.min(32767, next));
+            int idx = index + INDEX_STEP[code & 7];
+            index = Math.max(0, Math.min(88, idx));
+            return code;
+        }
     }
 
     private void fail(String message) {

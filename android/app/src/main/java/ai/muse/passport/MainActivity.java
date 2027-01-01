@@ -185,7 +185,6 @@ private TextView boardVolume;
         CheckBox sound=new CheckBox(this);
         sound.setText("声音也投到板子（实验 · 每次投送需系统授权）");
         sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false));
-        sound.setOnCheckedChangeListener((v,on)->getSharedPreferences("passport_ai",0).edit().putBoolean("cast_sound",on).apply());
         panel.addView(sound);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机电视 · "+TvLive.NAMES[channel])
                 .setView(panel).setNegativeButton("关闭",null)
@@ -193,6 +192,11 @@ private TextView boardVolume;
         tvPlayer=dialog;
         TvSource source=new TvSource(channel,video,dialog);
         LiveCast[] live=castButton(dialog,video);
+        sound.setOnCheckedChangeListener((v,on)->{
+            getSharedPreferences("passport_ai",0).edit().putBoolean("cast_sound",on).apply();
+            if(on && live[0]!=null && !live[0].closed)startCastAudio();
+            else if(!on)stopCastAudio();
+        });
         dialog.setOnDismissListener(d->{
             if(tvPlayer==dialog)tvPlayer=null;
             if(live[0]!=null)live[0].close();
@@ -269,7 +273,7 @@ private TextView boardVolume;
             while(audioPump && castAudio==session){
                 java.util.List<byte[]> packets=session.drain();
                 for(byte[] packet:packets){
-                    // CAST_AUDIO kind 0: one raw Opus packet (16 kHz mono, 60 ms, <=120 bytes), like radio.
+                    // CAST_AUDIO kind 0: one IMA ADPCM frame (8 kHz mono, 50 ms, 200 bytes).
                     byte[] body=new byte[1+packet.length];body[0]=0;
                     System.arraycopy(packet,0,body,1,packet.length);
                     BridgeService.sendCastAudio(body); // BLE busy: drop this packet, keep latency low
@@ -787,7 +791,7 @@ private TextView boardVolume;
             catch(Exception e){Toast.makeText(this,"无法打开视频选择器",Toast.LENGTH_LONG).show();}
         });
         add(xiaoPanel,clip,6);
-        add(xiaoPanel,text("视频和电视可连续投送，清晰度用投送弹窗里的滑块调整（往右更清晰：流畅/标准/清晰/超清，帧率略降）。勾选「声音也投到板子」可把声音一起送过去（需 1.0.52 固件）。请保持播放器开启。旧固件仅逐图显示。",13,MUTED,false),6);
+        add(xiaoPanel,text("视频和电视可连续投送，清晰度用投送弹窗里的滑块调整（往右更清晰：流畅/标准/清晰/超清，帧率略降）。勾选「声音也投到板子」可把声音一起送过去（需 1.0.60 及以上固件，电视和本地视频均支持）。请保持播放器开启。旧固件仅逐图显示。",13,MUTED,false),6);
         cancelPicture.setText("停止投送 · 取消图片或视频");
         add(xiaoPanel,cancelPicture,6);
         add(xiaoPanel,text("DeepSeek / 千问",16,INK,true),16);
@@ -978,11 +982,20 @@ private TextView boardVolume;
         videoPanel.setOrientation(LinearLayout.VERTICAL);
         videoPanel.addView(frame,new LinearLayout.LayoutParams(-1,-2));
         videoPanel.addView(clarityRow());
+        CheckBox sound=new CheckBox(this);
+        sound.setText("声音也投到板子（实验 · 每次投送需系统授权）");
+        sound.setChecked(getSharedPreferences("passport_ai",0).getBoolean("cast_sound",false));
+        videoPanel.addView(sound);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("手机预览 · 原视频")
                 .setView(videoPanel).setNegativeButton("关闭",null)
                 .setNeutralButton("连续投送",null)
                 .setPositiveButton("前6秒短片",(d,w)->prepareClip(uri)).create();
         LiveCast[] live=castButton(dialog,video);
+        sound.setOnCheckedChangeListener((v,on)->{
+            getSharedPreferences("passport_ai",0).edit().putBoolean("cast_sound",on).apply();
+            if(on && live[0]!=null && !live[0].closed)startCastAudio();
+            else if(!on)stopCastAudio();
+        });
         video.setOnCompletionListener(mp->{if(live[0]!=null)live[0].close();});
         dialog.setOnDismissListener(d->{if(live[0]!=null)live[0].close();controls.hide();video.stopPlayback();
             if("file".equals(uri.getScheme())&&!clipReading)new java.io.File(uri.getPath()).delete();

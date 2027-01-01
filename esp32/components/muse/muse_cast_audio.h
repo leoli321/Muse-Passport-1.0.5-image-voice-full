@@ -1,6 +1,7 @@
-/* Phone-cast media audio: raw Opus packets, 16 kHz mono, 60 ms (960 samples,
- * at most 120 bytes), the same encoding the radio and reply speech use,
- * streamed over the phone bridge while the phone casts video to the board. */
+/* Phone-cast media audio: raw IMA ADPCM frames, 8 kHz mono, 50 ms (400
+ * samples, 200 bytes), streamed over the phone bridge while the phone casts
+ * video to the board. A frame fits one BLE write at MTU 247, and the decoder
+ * needs no heap, leaving the 40 KB internal heap for live JPEG frames. */
 #pragma once
 
 #include <stdbool.h>
@@ -10,11 +11,11 @@
 /* Create the ring lock; call once from phone_bridge_init(). */
 void muse_cast_audio_init(void);
 
-/* Append one Opus packet. Starts playback on the first packet and the task
- * stops by itself after about 600 ms without new packets. */
+/* Append one ADPCM frame. Starts playback on the first frame and the task
+ * stops by itself after about 600 ms without new frames. */
 void muse_cast_audio_receive(const uint8_t *data, size_t len);
 
-/* Drop buffered packets and end playback promptly. */
+/* Drop buffered frames and end playback promptly. */
 void muse_cast_audio_stop(void);
 
 /* True while the speaker is playing phone-cast audio. */

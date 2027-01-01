@@ -1,19 +1,21 @@
-/* Phone-cast media audio playback for the Passport speaker.
+/* Low-memory phone-cast media audio playback for the Passport speaker.
  *
- * The phone captures its own media playback and encodes it with the same
- * Opus settings the radio and reply speech use: 16 kHz mono, 60 ms frames
- * (960 samples), at most 120 bytes per packet. Packets arrive over the BLE
- * phone bridge while the phone also casts video frames. The board decodes
- * each packet with the speech decoder and plays it through muse_audio_write,
- * which owns pacing, mute and the shared I2S bus - the same playback loop as
- * reply speech. A small packet ring absorbs BLE jitter; about 600 ms without
- * a packet and the task flushes one silence block, stops and frees the
- * decoder again. */
+ * The phone captures its own media playback, downsamples it to 8 kHz mono,
+ * encodes 50 ms (400 samples) as 200 bytes of IMA ADPCM and sends each frame
+ * as one BLE write. The board decodes with the same tiny state machine the
+ * voice upload uses, doubles the rate to the codec's 16 kHz and writes through
+ * muse_audio_write, which owns pacing, mute and the shared I2S bus.
+ *
+ * Unlike the Opus reply decoder (18 KB heap + 12 KB stack), this path has no
+ * per-session heap allocation and a 5 KB task stack, so it coexists with the
+ * roughly 24 KB of transient buffers used to draw a live cast JPEG frame.
+ * A small static frame ring absorbs BLE jitter; about 600 ms without a frame
+ * and the task flushes one silence block, stops and deletes itself. */
 #include "muse_cast_audio.h"
+#include "muse_adpcm.h"
 #include "muse_audio.h"
 #include "muse_speech.h"
 #include "muse_state.h"
-#include "passport_opus.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
@@ -23,33 +25,33 @@
 #include <stdatomic.h>
 #include <string.h>
 
-#define CAST_FRAMES 24      /* 24 x 60 ms = 1.44 s of Opus packets */
-#define CAST_PACKET 120     /* Opus encoder output ceiling (same as speech) */
-#define CAST_STACK 12288    /* Opus decode peaks at 9.1 KB, see muse_speech.c */
-#define CAST_IDLE_TICKS 30  /* x 20 ms = 600 ms without a packet */
-#define CAST_LOG_EVERY 100  /* progress log every 100 frames = 6 s */
+#define CAST_SAMPLES 400    /* 50 ms at 8 kHz */
+#define CAST_PACKET 200     /* 4-bit ADPCM for CAST_SAMPLES samples */
+#define CAST_FRAMES 12      /* 12 x 50 ms = 600 ms of frames */
+#define CAST_STACK 5120     /* decode + upsample buffers ~2.6 KB, logging headroom */
+#define CAST_IDLE_TICKS 30  /* x 20 ms = 600 ms without a frame */
+#define CAST_LOG_EVERY 40   /* progress log every 40 frames = 2 s */
 
 static const char *TAG = "cast_audio";
 
 static SemaphoreHandle_t lock;
 static uint8_t ring[CAST_FRAMES][CAST_PACKET];
 static uint8_t ring_len[CAST_FRAMES];
-static unsigned w, r;       /* absolute packet counters, modulo CAST_FRAMES */
-static atomic_uint dropped_packets, bad_packets;
+static unsigned w, r;       /* absolute frame counters, modulo CAST_FRAMES */
+static atomic_uint dropped_frames, bad_frames;
 static atomic_bool running, stopping;
-static void *s_decoder;     /* created before the play task; the task owns it */
 
 void muse_cast_audio_init(void) {
     if (!lock) lock = xSemaphoreCreateMutex();
 }
 
-/* Next packet for the speaker, or 0 when the ring is empty. Reply speech owns
+/* Next frame for the speaker, or 0 when the ring is empty. Reply speech owns
  * the speaker first, so cast audio is dropped, not queued, while it plays. */
 static size_t take(uint8_t *packet) {
     size_t len = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
     if (muse_speech_busy()) {
-        atomic_fetch_add(&dropped_packets, w - r);
+        atomic_fetch_add(&dropped_frames, w - r);
         r = w;
     } else if (w != r) {
         len = ring_len[r % CAST_FRAMES];
@@ -62,14 +64,14 @@ static size_t take(uint8_t *packet) {
 
 static void playback(void *arg) {
     (void)arg;
-    void *decoder = s_decoder;
-    s_decoder = NULL;
-    int16_t pcm[960];
+    int16_t pcm[CAST_SAMPLES];
+    int16_t up[CAST_SAMPLES * 2];
     uint8_t packet[CAST_PACKET];
+    muse_adpcm_t decoder = {0};
     unsigned frames = 0;
-    bool ok = decoder != NULL;
+    bool ok = true;
     int64_t started_us = esp_timer_get_time();
-    int64_t decode_peak_us = 0;
+    int16_t prev = 0;
     while (ok) {
         int idle = 0;
         while (ok) {
@@ -80,26 +82,22 @@ static void playback(void *arg) {
                 break;  /* idle timeout: maybe end the session */
             }
             idle = 0;
-            int64_t at = esp_timer_get_time();
-            int decoded = passport_opus_decode(decoder, packet, (int)len, pcm);
-            int64_t us = esp_timer_get_time() - at;
-            if (us > decode_peak_us) decode_peak_us = us;
-            if (decoded != 960) {
-                if (atomic_fetch_add(&bad_packets, 1) < 3) {
-                    ESP_LOGW(TAG, "decode failed len=%u result=%d", (unsigned)len, decoded);
-                }
-                continue;
+            unsigned samples = (unsigned)len * 2;
+            if (samples > CAST_SAMPLES) samples = CAST_SAMPLES;
+            muse_adpcm_decode_block(&decoder, packet, samples, pcm);
+            /* 8 kHz -> 16 kHz with one interpolated sample between originals. */
+            for (unsigned i = 0; i < samples; i++) {
+                int16_t cur = pcm[i];
+                up[2 * i] = (int16_t)(((int)prev + (int)cur) / 2);
+                up[2 * i + 1] = cur;
+                prev = cur;
             }
-            /* 960 samples = three 20 ms DMA writes, exactly like reply speech. */
-            for (unsigned off = 0; off < 960; off += MUSE_AUDIO_CHUNK) {
-                if (muse_audio_write(pcm + off, MUSE_AUDIO_CHUNK) != ESP_OK) { ok = false; break; }
-            }
-            if (!ok) break;
+            if (muse_audio_write(up, samples * 2) != ESP_OK) { ok = false; break; }
             frames++;
-            muse_state_set_level(muse_audio_level(pcm, 960));
+            muse_state_set_level(muse_audio_level(up, samples * 2));
             if (frames == 1 || frames % CAST_LOG_EVERY == 0) {
-                ESP_LOGI(TAG, "frame=%u len=%u decode_peak_us=%lld heap_free=%u largest=%u",
-                         frames, (unsigned)len, (long long)decode_peak_us,
+                ESP_LOGI(TAG, "frame=%u len=%u heap_free=%u largest=%u",
+                         frames, (unsigned)len,
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             }
@@ -110,7 +108,7 @@ static void playback(void *arg) {
             if (muse_audio_write(silence, MUSE_AUDIO_CHUNK) != ESP_OK) ok = false;
         }
         xSemaphoreTake(lock, portMAX_DELAY);
-        /* A packet that slipped in during the idle wait keeps the session alive. */
+        /* A frame that slipped in during the idle wait keeps the session alive. */
         bool resume = ok && !atomic_load(&stopping) && w != r;
         if (!resume) atomic_store(&running, false);
         xSemaphoreGive(lock);
@@ -120,45 +118,33 @@ static void playback(void *arg) {
         break;
     }
     muse_state_set_level(0);
-    ESP_LOGI(TAG, "finish frames=%u dropped=%u bad=%u ok=%d ms=%lld heap_free=%u",
-             frames, atomic_load(&dropped_packets), atomic_load(&bad_packets), (int)ok,
+    ESP_LOGI(TAG, "finish frames=%u dropped=%u bad=%u ok=%d ms=%lld heap_free=%u largest=%u",
+             frames, atomic_load(&dropped_frames), atomic_load(&bad_frames), (int)ok,
              (long long)((esp_timer_get_time() - started_us) / 1000),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    if (decoder) passport_opus_decoder_destroy(decoder);
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     vTaskDelete(NULL);
 }
 
 void muse_cast_audio_receive(const uint8_t *data, size_t len) {
     if (!lock || !data || !len) return;
     if (len > CAST_PACKET) {
-        if (atomic_fetch_add(&bad_packets, 1) < 3) ESP_LOGW(TAG, "packet too long: %u", (unsigned)len);
+        if (atomic_fetch_add(&bad_frames, 1) < 3) ESP_LOGW(TAG, "frame too long: %u", (unsigned)len);
         return;
     }
     bool started = false;
     xSemaphoreTake(lock, portMAX_DELAY);
     atomic_store(&stopping, false);
-    if (w - r == CAST_FRAMES) { r++; atomic_fetch_add(&dropped_packets, 1); } /* overflow: drop the oldest */
+    if (w - r == CAST_FRAMES) { r++; atomic_fetch_add(&dropped_frames, 1); } /* overflow: drop the oldest */
     memcpy(ring[w % CAST_FRAMES], data, len);
     ring_len[w % CAST_FRAMES] = (uint8_t)len;
     w++;
     if (!atomic_load(&running)) {
-        void *decoder = passport_opus_decoder_create();
-        if (!decoder) {
-            r = w;
-            xSemaphoreGive(lock);
-            ESP_LOGE(TAG, "decoder alloc failed: free=%u largest=%u",
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-            return;
-        }
-        s_decoder = decoder;
         atomic_store(&running, true);
         if (xTaskCreate(playback, "cast_audio", CAST_STACK, NULL, 5, NULL) != pdPASS) {
-            s_decoder = NULL;
             atomic_store(&running, false);
             r = w;
             xSemaphoreGive(lock);
-            passport_opus_decoder_destroy(decoder);
             ESP_LOGE(TAG, "task alloc failed: free=%u largest=%u",
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
