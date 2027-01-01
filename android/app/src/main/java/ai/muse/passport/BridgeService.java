@@ -625,6 +625,14 @@ public final class BridgeService extends Service {
     /** Arm a tool selected on the Passport or by a pre-tool voice request. */
     public boolean armXiaoTool(String id){
         if(id==null || !passportLinked || !xiaoEnabled() || stopping)return false;
+        if(id.startsWith("tv:")){
+            // Board menu TV row: hand the channel to the live TV player, which casts frames while it plays.
+            int channel;
+            try{channel=Integer.parseInt(id.substring(3));}catch(Exception e){return false;}
+            if(channel<0||channel>=TvLive.COUNT||!xiaoPlayTv(channel))return false;
+            nextPicture.set(null);cancelCast();nextTrack.set(null);
+            return true;
+        }
         String value=null;
         if(XiaoRadio.parse(id)>=0)value=id;
         else if("study-next".equals(id))value=xiaoStudyNext();

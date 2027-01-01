@@ -57,7 +57,7 @@ def _station_of(text):
     return 0
 
 
-TV_NAMES = ("CCTV-1 综合", "CCTV-2 财经", "CCTV-3 综艺", "CCTV-4 中文国际", "CCTV-5 体育", "CCTV-5+ 体育赛事", "CCTV-6 电影", "CCTV-7 国防军事", "CCTV-8 电视剧", "CCTV-9 纪录", "CCTV-10 科教", "CCTV-11 戏曲", "CCTV-12 社会与法", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-15 音乐", "CCTV-16 奥林匹克", "CCTV-17 农业农村", "北京卫视", "湖南卫视", "浙江卫视", "东方卫视", "江苏卫视", "安徽卫视", "山东卫视", "湖北卫视", "广东卫视", "深圳卫视", "四川卫视", "河南卫视", "江西卫视", "天津卫视", "重庆卫视", "东南卫视", "黑龙江卫视", "辽宁卫视", "吉林卫视", "河北卫视", "山西卫视", "陕西卫视", "甘肃卫视", "贵州卫视", "云南卫视", "广西卫视", "海南卫视", "宁夏卫视", "青海卫视", "新疆卫视", "西藏卫视", "内蒙古卫视", "兵团卫视", "延边卫视", "金鹰卡通", "凤凰卫视香港台", "新加坡 CNA 新闻", "CNA 纪录频道", "NHK WORLD-JAPAN")
+TV_NAMES = ("CCTV-1 综合", "CCTV-2 财经", "CCTV-3 综艺", "CCTV-4 中文国际", "CCTV-5 体育", "CCTV-5+ 体育赛事", "CCTV-6 电影", "CCTV-7 国防军事", "CCTV-8 电视剧", "CCTV-9 纪录", "CCTV-10 科教", "CCTV-11 戏曲", "CCTV-12 社会与法", "CCTV-13 新闻", "CCTV-14 少儿", "CCTV-15 音乐", "CCTV-16 奥林匹克", "CCTV-17 农业农村", "北京卫视", "湖南卫视", "浙江卫视", "东方卫视", "江苏卫视", "安徽卫视", "山东卫视", "湖北卫视", "广东卫视", "深圳卫视", "四川卫视", "河南卫视", "江西卫视", "天津卫视", "重庆卫视", "东南卫视", "黑龙江卫视", "辽宁卫视", "吉林卫视", "河北卫视", "山西卫视", "陕西卫视", "甘肃卫视", "贵州卫视", "云南卫视", "广西卫视", "海南卫视", "宁夏卫视", "青海卫视", "新疆卫视", "西藏卫视", "内蒙古卫视", "兵团卫视", "延边卫视", "金鹰卡通", "凤凰卫视中文台", "新加坡 CNA 新闻", "CNA 纪录频道", "NHK WORLD-JAPAN", "凤凰卫视资讯台", "凤凰卫视香港台")
 
 _TV_SATELLITE = ("北京","湖南","浙江","东方","江苏","安徽","山东","湖北","广东","深圳","四川","河南","江西","天津","重庆","东南","黑龙江","辽宁","吉林","河北","山西","陕西","甘肃","贵州","云南","广西","海南","宁夏","青海","新疆","西藏","内蒙古","兵团","延边")
 _TV_CN = ("一","二","三","四","五","六","七","八","九","十","十一","十二","十三","十四","十五","十六","十七")
@@ -87,7 +87,9 @@ def _tv_number(number, plus=False):
 def _tv_channel(text):
     t = (text or "").upper().replace(" ", "").replace("　", "")
     for aliases, name in (
-        (("凤凰卫视","凤凰台","鳳凰衛視","凤凰卫视香港台","凤凰香港台","鳳凰衛視香港台"),"凤凰卫视香港台"),
+        (("凤凰卫视","凤凰台","鳳凰衛視","凤凰卫视中文台","凤凰中文台","鳳凰衛視中文台"),"凤凰卫视中文台"),
+        (("凤凰资讯台","凤凰卫视资讯台","凤凰资讯","鳳凰資訊台","鳳凰衛視資訊台"),"凤凰卫视资讯台"),
+        (("凤凰卫视香港台","凤凰香港台","鳳凰衛視香港台","香港凤凰台"),"凤凰卫视香港台"),
         (("CNA","新加坡CNA新闻","CNA新闻"),"新加坡 CNA 新闻"),
         (("CNA纪录","CNA纪录频道"),"CNA 纪录频道"),
         (("NHK","NHKWORLD","NHKWORLD-JAPAN"),"NHK WORLD-JAPAN"),
@@ -126,6 +128,29 @@ def _tv_channel(text):
     if "央视" in t or "CCTV" in t or "电视" in t:
         return 0
     return -1
+
+
+_VOLUME_RE = re.compile(
+    r"(?:小智[，, ]*)?(?:请|麻烦)?(?:帮我|给我)?(?:把|将)?"
+    r"(?:(?:设置|设定|调整|调节|调|改)(?:一下)?)?"
+    r"(?:板子)?(?:的)?(?:语音)?(?:音量|声音|喇叭)"
+    r"(?:(?:设置|设定|调整|调节|调|设|改)(?:一下)?)?"
+    r"(?:(?:调到|调成|调至|设为|设置到|设置为|设置成|调整到|调整成|调整至|改到|改成|到|至|为|成))?"
+    r"(?:百分之)?(100|[0-9]{1,2})[%％]?(?:吧|啊|呀)?")
+_VOLUME_HELP_RE = re.compile(
+    r"(?:小智[，, ]*)?(?:请|麻烦)?(?:帮我|给我)?(?:(?:设置|设定|调整|调节|调)(?:一下)?)?"
+    r"(?:板子)?(?:的)?(?:语音)?(?:音量|声音)(?:设置|调整|调节)?")
+
+
+def _volume_request(text):
+    """Returns (percent, help_only) for a board speaker volume command."""
+    t = (text or "").strip(" ，。！？!?")
+    m = _VOLUME_RE.fullmatch(t)
+    if m:
+        return int(m.group(1)), False
+    if _VOLUME_HELP_RE.fullmatch(t):
+        return None, True
+    return None, False
 
 
 def _tv_request(text):
@@ -831,11 +856,15 @@ class XiaoClient:
                                 if not queued:
                                     return transcript, "请先用小智模式连接板子。"
                                 return transcript, "已请求播放" + TV_NAMES[channel] + "，请保持伴侣在前台。"
-                            volume = re.fullmatch(r"(?:请)?(?:把)?(?:板子)?音量(?:调到|设为|调成|设置为)?(?:百分之)?(100|[0-9]{1,2})[%％]?", transcript.strip(" ，。！？!?"))
-                            if volume and hasattr(self.callbacks, "xiaoVolume"):
-                                ok = self.callbacks.xiaoVolume(int(volume[1]))
-                                self._drop_current()
-                                return transcript, ("已请求调整板子音量到" + volume[1] + "%") if ok else "请先连接板子。"
+                            volume, volume_help = _volume_request(transcript)
+                            if hasattr(self.callbacks, "xiaoVolume"):
+                                if volume is not None:
+                                    ok = self.callbacks.xiaoVolume(volume)
+                                    self._drop_current()
+                                    return transcript, ("已请求调整板子音量到" + str(volume) + "%") if ok else "请先连接板子。"
+                                if volume_help:
+                                    self._drop_current()
+                                    return transcript, "请说音量调到多少，例如：把音量调到 50。"
                             quick = self._clock_reply(transcript)
                             if quick:
                                 self._drop_current()

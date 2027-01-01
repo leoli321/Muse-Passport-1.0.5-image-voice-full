@@ -71,6 +71,7 @@ typedef enum {
     ITEM_XIAO_MUSIC,
     ITEM_XIAO_CLASSIC,
     ITEM_XIAO_STUDY,
+    ITEM_XIAO_TV,
     ITEM_VOLUME,
     ITEM_SPEAKER,
     ITEM_FOLLOW,
@@ -94,6 +95,7 @@ static const char *const ITEM_NAMES[ITEM_COUNT] = {
     [ITEM_XIAO_MUSIC] = "小智·音乐广播",
     [ITEM_XIAO_CLASSIC] = "小智·经典音乐",
     [ITEM_XIAO_STUDY] = "小智·学习卡片",
+    [ITEM_XIAO_TV] = "小智·电视频道",
 #if CONFIG_MUSE_PHONE_BRIDGE
     [ITEM_VOLUME] = MUSE_UI_TEXT("Volume", "音量"),
     [ITEM_SPEAKER] = MUSE_UI_TEXT("Speaker", "回复朗读"),
@@ -122,6 +124,7 @@ static const char *const ITEM_ACTIONS[ITEM_COUNT] = {
     [ITEM_XIAO_MUSIC] = MUSE_UI_TEXT("Play", "播放"),
     [ITEM_XIAO_CLASSIC] = MUSE_UI_TEXT("Play", "播放"),
     [ITEM_XIAO_STUDY] = MUSE_UI_TEXT("Next", "下一张"),
+    [ITEM_XIAO_TV] = MUSE_UI_TEXT("Open", "进入"),
     [ITEM_VOLUME] = MUSE_UI_TEXT("Change", "调整"),
     [ITEM_SPEAKER] = MUSE_UI_TEXT("Toggle", "切换"),
     [ITEM_FOLLOW] = MUSE_UI_TEXT("Resume", "恢复"),
@@ -146,9 +149,31 @@ static const int SLEEP_STEPS[] = { 0, 30, 60, 120, 300, 600 };
 static const char *const SLEEP_NAMES[] = { MUSE_UI_TEXT("Never", "不熄屏"), MUSE_UI_TEXT("30 s", "30 秒"), MUSE_UI_TEXT("1 min", "1 分钟"), MUSE_UI_TEXT("2 min", "2 分钟"), MUSE_UI_TEXT("5 min", "5 分钟"), MUSE_UI_TEXT("10 min", "10 分钟") };
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
+/* TV channels opened from the menu. The number is the channel index in the
+ * companion app's TvLive.NAMES table; keep both lists in the same order. */
+typedef struct {
+    const char *name;
+    int channel;
+} tv_item_t;
+
+static const tv_item_t TV_ITEMS[] = {
+    { "CCTV-1 综合", 0 },
+    { "CCTV-13 新闻", 13 },
+    { "凤凰卫视中文台", 53 },
+    { "凤凰卫视资讯台", 57 },
+    { "凤凰卫视香港台", 58 },
+    { "湖南卫视", 19 },
+    { "浙江卫视", 20 },
+    { "东方卫视", 21 },
+    { "江苏卫视", 22 },
+};
+#define TV_CHANNELS COUNT(TV_ITEMS)
+#define TV_ROWS (TV_CHANNELS + 1)   /* the last row goes back to settings */
+
 typedef enum {
     VIEW_CLOSED,
     VIEW_LIST,
+    VIEW_TV,
     VIEW_STATUS,
     VIEW_BATTERY,
     VIEW_POWER,
@@ -168,6 +193,11 @@ static float s_last_key;
 static float s_next_refresh;
 static int64_t s_batt_shown_us;   /* the battery page reads the PM stats, so once a second */
 
+static int s_tv_sel;
+static int s_tv_shown = -1;
+static int s_tv_first;          /* top visible TV row */
+static lv_obj_t *s_tv_list;
+static lv_obj_t *s_tv_rows[TV_ROWS];
 static lv_obj_t *s_root;
 static lv_obj_t *s_title;
 static lv_obj_t *s_list;
@@ -355,6 +385,20 @@ static void refresh(void)
             set_text(s_hint_select, ITEM_ACTIONS[s_sel]);
             s_shown_sel = s_sel;
         }
+    } else if (s_view == VIEW_TV) {
+        if (s_tv_sel != s_tv_shown) {
+            for (int i = 0; i < TV_ROWS; i++) {
+                lv_obj_set_style_bg_opa(s_tv_rows[i], i == s_tv_sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+            }
+            if (s_tv_sel < s_tv_first) {
+                s_tv_first = s_tv_sel;
+            } else if (s_tv_sel >= s_tv_first + s_visible_rows) {
+                s_tv_first = s_tv_sel - s_visible_rows + 1;
+            }
+            lv_obj_scroll_to_y(s_tv_list, s_tv_first * s_row_h, LV_ANIM_OFF);
+            set_text(s_hint_select, s_tv_sel < TV_CHANNELS ? MUSE_UI_TEXT("Play", "播放") : MUSE_UI_TEXT("Back", "返回"));
+            s_tv_shown = s_tv_sel;
+        }
     } else if (s_view == VIEW_STATUS) {
         status_text(buf, sizeof(buf));
         set_text(s_page, buf);
@@ -374,11 +418,17 @@ static void show(view_t view)
     s_shown_sel = -1;
     s_batt_shown_us = 0;
     lv_obj_set_flag(s_list, LV_OBJ_FLAG_HIDDEN, view != VIEW_LIST);
-    lv_obj_set_flag(s_page, LV_OBJ_FLAG_HIDDEN, view == VIEW_LIST);
+    lv_obj_set_flag(s_tv_list, LV_OBJ_FLAG_HIDDEN, view != VIEW_TV);
+    lv_obj_set_flag(s_page, LV_OBJ_FLAG_HIDDEN, view == VIEW_LIST || view == VIEW_TV);
     bool danger = view == VIEW_POWER || view == VIEW_RESET;
     lv_obj_set_style_text_color(s_hint_select, lv_color_hex(danger ? COLOR_DANGER : COLOR_TEXT), 0);
 
     switch (view) {
+    case VIEW_TV:
+        set_text(s_title, "小智·电视频道");
+        set_text(s_hint_down, s_down_text);
+        set_text(s_hint_select, MUSE_UI_TEXT("Play", "播放"));
+        break;
     case VIEW_STATUS:
     case VIEW_BATTERY:
         set_text(s_title, view == VIEW_STATUS ? MUSE_UI_TEXT("STATUS", "连接状态") : MUSE_UI_TEXT("BATTERY", "电池"));
@@ -442,6 +492,13 @@ static void activate(int item)
     case ITEM_XIAO_STUDY:
         muse_passport_tool_run("study-next");
         muse_menu_close();
+        return;
+    case ITEM_XIAO_TV:
+        s_tv_sel = 0;
+        s_tv_first = 0;
+        s_tv_shown = -1;
+        lv_obj_scroll_to_y(s_tv_list, 0, LV_ANIM_OFF);
+        show(VIEW_TV);
         return;
     case ITEM_VOLUME:
         muse_settings_set_volume(next_step(VOLUME_STEPS, COUNT(VOLUME_STEPS), muse_settings_volume()));
@@ -508,6 +565,22 @@ static void handle(muse_menu_key_t key)
             refresh();
         } else if (key == MUSE_MENU_SELECT) {
             activate(s_sel);
+        }
+        break;
+    case VIEW_TV:
+        if (key == MUSE_MENU_DOWN || key == MUSE_MENU_UP) {
+            int direction = key == MUSE_MENU_UP ? -1 : 1;
+            s_tv_sel = (s_tv_sel + TV_ROWS + direction) % TV_ROWS;
+            refresh();
+        } else if (key == MUSE_MENU_SELECT) {
+            if (s_tv_sel >= TV_CHANNELS) {
+                show(VIEW_LIST);
+            } else {
+                char id[16];
+                snprintf(id, sizeof(id), "tv:%d", TV_ITEMS[s_tv_sel].channel);
+                muse_passport_tool_run(id);
+                muse_menu_close();
+            }
         }
         break;
     case VIEW_STATUS:
@@ -633,6 +706,30 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
         s_values[i] = label(r, font, COLOR_ACCENT, "");
         lv_obj_align(s_values[i], LV_ALIGN_RIGHT_MID, 0, 0);
         s_rows[i] = r;
+    }
+
+    s_tv_list = lv_obj_create(s_root);
+    lv_obj_remove_style_all(s_tv_list);
+    lv_obj_set_size(s_tv_list, w - strip, s_visible_rows * s_row_h);
+    lv_obj_set_pos(s_tv_list, 0, title_h);
+    lv_obj_set_style_pad_hor(s_tv_list, pad, 0);
+    lv_obj_set_flex_flow(s_tv_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(s_tv_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(s_tv_list, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_tv_list, LV_OBJ_FLAG_HIDDEN);
+    for (int i = 0; i < TV_ROWS; i++) {
+        lv_obj_t *r = lv_obj_create(s_tv_list);
+        lv_obj_remove_style_all(r);
+        lv_obj_set_size(r, lv_pct(100), s_row_h);
+        lv_obj_set_style_pad_hor(r, small ? 3 : 10, 0);
+        lv_obj_set_style_radius(r, small ? 3 : 8, 0);
+        lv_obj_set_style_bg_color(r, lv_color_hex(COLOR_SELECTED), 0);
+        lv_obj_remove_flag(r, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        bool back = i >= TV_CHANNELS;
+        lv_obj_align(label(r, font, back ? COLOR_DIM : COLOR_TEXT,
+                           back ? MUSE_UI_TEXT("Back to settings", "返回设置") : TV_ITEMS[i].name),
+                     LV_ALIGN_LEFT_MID, 0, 0);
+        s_tv_rows[i] = r;
     }
 
     s_page = label(s_root, fine, COLOR_TEXT, "");

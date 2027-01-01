@@ -90,7 +90,12 @@ static void tool_task(void *arg)
             muse_speech_stop();
             vTaskDelay(pdMS_TO_TICKS(400));
         }
-        if (!muse_voice_request_auto_turn()) muse_state_set_caption("语音通道忙，请稍后再试");
+        if (strncmp(id, "tv:", 3) == 0) {
+            /* TV rows cast from the phone player while the board stays idle;
+             * a silent voice turn here would cancel the first cast frames. */
+        } else if (!muse_voice_request_auto_turn()) {
+            muse_state_set_caption("语音通道忙，请稍后再试");
+        }
     } else {
         ESP_LOGW(TAG, "tool request failed: %s status=%d done=%d", id, status, done);
         muse_state_set_caption("手机端未响应，请更新伴侣 App");

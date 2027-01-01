@@ -40,7 +40,8 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
         from xz_companion import TV_NAMES
         self.device.xiaoPlayTv = Mock(return_value=True)
         self.device.xiaoTvFrame = Mock()
-        for command, name in (("播放凤凰卫视", "凤凰卫视香港台"), ("打开凤凰台直播投送到板子", "凤凰卫视香港台"),
+        for command, name in (("播放凤凰卫视", "凤凰卫视中文台"), ("打开凤凰台直播投送到板子", "凤凰卫视中文台"),
+                              ("播放凤凰卫视资讯台", "凤凰卫视资讯台"), ("播放凤凰香港台", "凤凰卫视香港台"),
                               ("播放CNA新闻", "新加坡 CNA 新闻"), ("播放NHK", "NHK WORLD-JAPAN"),
                               ("打开央视综合频道", "CCTV-1 综合")):
             self.device.xiaoPlayTv.reset_mock()
@@ -50,6 +51,8 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
 
     def test_direct_international_channels(self):
         from xz_companion import _tv_request, TV_NAMES
+        self.assertEqual((len(TV_NAMES), TV_NAMES[53], TV_NAMES[57], TV_NAMES[58]),
+                         (59, "凤凰卫视中文台", "凤凰卫视资讯台", "凤凰卫视香港台"))
         for command, label in (("打开凤凰香港台","凤凰卫视香港台"),("看CNA新闻","新加坡 CNA 新闻"),
                                ("播放CNA纪录","CNA 纪录频道"),("打开NHK","NHK WORLD-JAPAN")):
             channel = _tv_request(command)
@@ -91,12 +94,20 @@ class FastMedia(unittest.IsolatedAsyncioTestCase):
 
     async def test_board_volume_command(self):
         self.device.xiaoVolume=Mock(return_value=True)
-        turn=await self.ask("把音量调到35%。")
-        self.device.xiaoVolume.assert_called_once_with(35)
-        self.assertIn("35%",turn["history"]["rows"][-1]["display_text"])
-        for q in ("不要把音量调到80","音量调到110","音量降到-20"):
+        for phrase, value in (("把音量调到35%。",35), ("小智，把音量调到50%",50), ("设置音量到60",60),
+                              ("设置音量50",50), ("把音量设置到70",70), ("请帮我将板子音量设为25",25),
+                              ("把语音音量调到80吧",80), ("声音调到100",100)):
+            self.device.xiaoVolume.reset_mock()
+            await self.ask(phrase)
+            self.device.xiaoVolume.assert_called_once_with(value)
+        self.device.xiaoVolume.reset_mock()
+        turn=await self.ask("设置音量")
+        self.assertEqual(turn["history"]["rows"][-1]["display_text"],"请说音量调到多少，例如：把音量调到 50。")
+        self.device.xiaoVolume.assert_not_called()
+        for q in ("不要把音量调到80","音量调到110","音量降到-20","把音乐音量调到50","音量调到五十"):
+            self.device.xiaoVolume.reset_mock()
             await self.ask(q,True)
-        self.device.xiaoVolume.assert_called_once_with(35)
+            self.device.xiaoVolume.assert_not_called()
 
     async def test_repeat_song_does_not_capture_compound(self):
         self.assertEqual(self.client._music_query("再放一次音乐试试。"),"")
