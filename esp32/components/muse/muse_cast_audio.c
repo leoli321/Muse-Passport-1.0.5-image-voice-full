@@ -7,7 +7,7 @@
  * muse_audio_write, which owns pacing, mute and the shared I2S bus.
  *
  * Unlike the Opus reply decoder (18 KB heap + 12 KB stack), this path has no
- * per-session heap allocation and a 5 KB task stack, so it coexists with the
+ * per-session heap allocation and a 4 KB task stack, so it coexists with the
  * roughly 24 KB of transient buffers used to draw a live cast JPEG frame.
  * A small static frame ring absorbs BLE jitter; about 600 ms without a frame
  * and the task flushes one silence block, stops and deletes itself. */
@@ -28,7 +28,7 @@
 #define CAST_SAMPLES 400    /* 50 ms at 8 kHz */
 #define CAST_PACKET 200     /* 4-bit ADPCM for CAST_SAMPLES samples */
 #define CAST_FRAMES 12      /* 12 x 50 ms = 600 ms of frames */
-#define CAST_STACK 5120     /* decode + upsample buffers ~2.6 KB, logging headroom */
+#define CAST_STACK 4096     /* decode + upsample buffers ~2.6 KB */
 #define CAST_IDLE_TICKS 30  /* x 20 ms = 600 ms without a frame */
 #define CAST_LOG_EVERY 40   /* progress log every 40 frames = 2 s */
 
