@@ -120,11 +120,11 @@ final class TvLive {
         {"http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_BINGTUAN/G_BINGTUAN.m3u8"},
         {"https://srs.iyb983.cn/video/CYS/index.m3u8"},
         {"http://124.228.160.201:9901/tsfile/live/0011_1.m3u8?key=txiptv&playlive=1&authid=0"},
-        {"https://cdn6.cc.cd/163189/fhzw","http://php.jdshipin.com:8880/TVOD/iptv.php?id=fhzw"},
+        {"https://cdn5.163189.xyz/163189/fhzw?ext=.m3u8","https://cdn.qd.je/163189/fhzw?ext=.m3u8"},
         {"https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8", "https://mumt05.tangotv.in/87NeALx2CNA/index.m3u8"},
         {"https://amg01082-cna-amg01082c1-rlaxx-us-11304.playouts.now.amagi.tv/playlist.m3u8", "https://amg01082-cna-amg01082c1-vidaa-gb-7580.playouts.now.amagi.tv/playlist.m3u8"},
         {"https://masterpl.hls.nhkworld.jp/hls/w/live/smarttv.m3u8", "https://media-osa.hls.nhkworld.jp/hls/w/live/master.m3u8", "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"},
-        {"https://cdn6.cc.cd/163189/fhzx","http://php.jdshipin.com:8880/TVOD/iptv.php?id=fhzx"},
+        {"https://cdn5.163189.xyz/163189/fhzx?ext=.m3u8","https://cdn.qd.je/163189/fhzx?ext=.m3u8"},
     };
     /** Channels whose CDN requires the AptvPlayer UA. */
     static final boolean[] NEEDS_UA = {
