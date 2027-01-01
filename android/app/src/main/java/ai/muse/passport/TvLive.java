@@ -2,9 +2,9 @@ package ai.muse.passport;
 
 import java.util.Locale;
 
-/** Curated public CCTV / satellite / cartoon channels, verified 2026-12-30; Phoenix 中文台/资讯台 re-sourced and verified 2027-01-01. */
+/** Curated public CCTV / satellite / cartoon channels, verified 2026-12-30; Phoenix 中文台/资讯台 re-sourced and verified 2027-01-01; HBO channels verified 2027-01-01 on phone. */
 final class TvLive {
-    static final int CCTV = 0, SATELLITE = 1, WORLD = 2;
+    static final int CCTV = 0, SATELLITE = 1, WORLD = 2, HBO = 3;
     static final String[] NAMES = {
         "CCTV-1 综合",
         "CCTV-2 财经",
@@ -65,6 +65,8 @@ final class TvLive {
         "NHK WORLD-JAPAN",
         "凤凰卫视资讯台",
         "凤凰卫视香港台",
+        "HBO",
+        "HBO 2",
     };
     /** Primary URL first, then public fallbacks. */
     static final String[][] URLS = {
@@ -127,10 +129,14 @@ final class TvLive {
         {"https://masterpl.hls.nhkworld.jp/hls/w/live/smarttv.m3u8", "https://media-osa.hls.nhkworld.jp/hls/w/live/master.m3u8", "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"},
         {"https://cdn5.163189.xyz/163189/fhzx?ext=.m3u8","https://cdn.qd.je/163189/fhzx?ext=.m3u8","http://120.237.39.10:9901/tsfile/live/1036_1.m3u8?key=txiptv&playlive=1&authid=0"},
         {"http://43.152.224.209/qctv.fengshows.cn/live/0701phk72.flv","http://103.38.82.178:5006/fengshows-hongkong.flv?live=1"},
+        {"http://tvsen7.aynascope.net/hbo/index.m3u8", "http://15.204.246.24:8080/HBOHD/index.m3u8"},
+        {"http://tvsen7.aynascope.net/hbo2/index.m3u8", "http://15.204.246.24:8080/HBO2HD/index.m3u8"},
     };
     /** Channels whose CDN requires the AptvPlayer UA. */
     static final boolean[] NEEDS_UA = {
         false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false, false,
+        false,
+        false,
         false,
         false,
         false,
@@ -146,6 +152,8 @@ final class TvLive {
         2,
         2,
         2,
+        3,
+        3,
     };
     static final int COUNT = NAMES.length;
     static final String UA = "AptvPlayer-UA";
@@ -186,6 +194,11 @@ final class TvLive {
     static int match(String text) {
         if (text == null) return -1;
         String t = text.toUpperCase(Locale.ROOT).replace(" ", "").replace("　", "");
+        if(t.contains("HBO")){
+            if(t.contains("2")||t.contains("二"))return find("HBO 2");
+            return find("HBO");
+        }
+        if(t.contains("卫视中文台")||t.contains("衛視中文台")||t.contains("卫视中文")||t.contains("衛視中文"))return find("凤凰卫视中文台");
         if(t.contains("凤凰")||t.contains("鳳凰")){
             if(t.contains("香港"))return find("凤凰卫视香港台");
             return (t.contains("资讯")||t.contains("資訊"))?find("凤凰卫视资讯台"):find("凤凰卫视中文台");
